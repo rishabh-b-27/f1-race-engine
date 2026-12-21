@@ -25,3 +25,7 @@ build/
 
 # FastF1 cache
 .fastf1/
+# FastF1 cache and generated test data
+.fastf1-cache/
+tests/v2/dev_race.json
+data/processed/
