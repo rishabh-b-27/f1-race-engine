@@ -35,20 +35,27 @@ All forecasting choices (ensemble weights, training settings, range width) were 
 | RaceNet | `src/v2/race_net.py` | A GRU per car, self-attention across cars, three tasks learned together, online learning |
 | Ensemble and ranges | `src/v2/combine.py` | Weighted pooling, Sinkhorn for a consistent finish table, adaptive conformal prediction |
 | Team behaviour | `src/v2/behaviour.py` | Pit stops as a survival model (AUC 0.82), overtaking with circuit effects (AUC 0.91) |
+| Tyre wear for planning | `src/v2/tyres.py` | Pooled wear from 2022–24, adjusted by the live race |
 | Pitlane Strategist | `docs/js/strategist.js` | Monte Carlo race simulator that runs in the browser |
+
+### Pit wall assistant
+
+Pause a race on any lap and ask in plain words: "best strategy for Piastri", "what if we stop on lap 40 for Softs", "what if there is a safety car". It returns every realistic plan with expected finish, usual range and the reason. It is not a language model: `docs/js/assistant.js` works out the question, runs the simulator and reports what it computed.
+
+**It cannot see ahead.** `docs/js/snapshot.js` builds a frozen copy of the race holding only what was timed before the chosen driver crossed the line, including for cars behind that had not finished the lap. `tests/snapshot.test.mjs` scrambles everything after that moment in all 24 races and checks that all 768 answers stay identical.
 
 ### Strategist check
 
-Called five laps before 256 real green-flag stops, without seeing the team's plan:
+811 moments in dry races: stop in the next 6 laps, or stay out?
 
-| | Learned rivals | Old fixed rules |
-|---|---|---|
-| First stop within 2 laps of the team | 34% | 29% |
-| Within 5 laps | 76% | 79% |
-| Same tyre | 48% | 47% |
-| Finish-order error (lower is better) | 1.35 | 1.56 |
+| | Learned rivals | Fixed rules | Always "stay out" |
+|---|---|---|---|
+| Agreed with the team | 75% | 73% | 77% |
+| Said stop when the team stopped | 55% | 58% | 0% |
+| Said stay when the team stayed | 81% | 78% | 100% |
+| Finish-order error (lower is better) | 1.32 | 1.50 | |
 
-Learned behaviour clearly improves the simulated finishing order. On pit timing the gains are small and mixed.
+It spots over half of real stops, but its overall agreement is no better than never stopping. Treat it as a second opinion. Learned behaviour does clearly improve the simulated finishing order.
 
 ## Run it
 
@@ -61,13 +68,15 @@ python -m src.v2.walk             # train and forecast race by race (about 17 mi
 python -m src.v2.build            # scores and website data
 node scripts/backtest.mjs         # strategist check
 pytest tests/v2
+node --test tests/snapshot.test.mjs # proves the assistant cannot see ahead
 python -m http.server -d docs     # open localhost:8000
 ```
 
 ## Limits
 
 - The strategist assumes fresh tyres of every type, sets stint limits and safety-car pit cost by hand, and does not simulate retirements.
-- Its overtaking rule was corrected after looking at 2025 races, so its table above is not a fully blind test.
+- Its overtaking rule and tyre wear shape were adjusted after looking at 2025 races, so its table above is not a fully blind test.
+- It has no rain forecast, so advice on a wet or drying track assumes nothing changes.
 - Tyre types for laps 1–24 of Miami 2025 are missing from the source feed.
 
 ## Data

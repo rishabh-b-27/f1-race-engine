@@ -3,13 +3,15 @@
 //
 //   1. Field test. At 25, 50 and 75% distance, simulate the rest of the race and
 //      score the finish odds it gives every car against the real result.
-//   2. Pit wall test. Five laps before each real green-flag stop, ask for a call
-//      and compare it with what the team did. The real plan is never shown to it.
+//   2. Pit wall test. At four points of each dry race, ask for a call for every other car
+//      using a frozen snapshot, and check "stop within six laps, or stay out" against what
+//      the team did. Laps where teams stayed out count as much as laps where they stopped.
 //
 //   node scripts/backtest.mjs [runs]
 import fs from 'node:fs'
 import path from 'node:path'
 import { advise, fieldOdds, setBehaviour } from '../docs/js/strategist.js'
+import { freeze } from '../docs/js/snapshot.js'
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
 const dir = path.join(root, 'docs', 'data')
@@ -17,9 +19,10 @@ const runs = +(process.argv[2] || 60)
 const [part, parts] = (process.argv[3] || '0/1').split('/').map(Number)   // split races across processes
 const season = JSON.parse(fs.readFileSync(path.join(dir, 'season.json')))
 setBehaviour(JSON.parse(fs.readFileSync(path.join(dir, 'behaviour.json'))))
-const LEAD = 5
+const SOON = 6
 const field = { learned: [], fixed: [] }
-const wall = { learned: { n: 0, w2: 0, w5: 0, comp: 0 }, fixed: { n: 0, w2: 0, w5: 0, comp: 0 } }
+const blank = () => ({ n: 0, stops: 0, caught: 0, quiet: 0, comp: 0 })
+const wall = { learned: blank(), fixed: blank() }
 for (const [ri, r] of season.races.entries()) {
   if (ri % parts !== part) continue
   const race = JSON.parse(fs.readFileSync(path.join(dir, 'races', r.slug + '.json')))
@@ -43,19 +46,20 @@ for (const [ri, r] of season.races.entries()) {
       })
       field[mode].push({ race: r.name, frac, rps: rps / codes.length, hold: hold / codes.length })
     }
-    for (const [i, stop] of race.stops.entries()) {
-      if (i % 2) continue                      // every other stop, to keep the run short
-      const lap = stop.Lap - LEAD
-      if (stop.RaceState !== 'GREEN' || !stop.To || stop.To === 'UNKNOWN' || lap < 3 || !race.params[lap]) continue
-      const res = advise(race, lap, stop.Driver, { runs, fixed })
-      if (res.error) continue
-      const w = wall[mode], first = res.best.stops[0]
-      w.n++
-      if (!first) continue
-      const d = Math.abs(first.lap - stop.Lap)
-      if (d <= 2) w.w2++
-      if (d <= 5) w.w5++
-      if (first.compound === stop.To) w.comp++
+    for (const frac of [0.2, 0.35, 0.5, 0.65]) {
+      const lap = Math.round(race.totalLaps * frac)
+      for (const [i, row] of race.laps[lap].entries()) {
+        if (i % 2 || race.state[lap] !== 'GREEN') continue    // every other car, to keep the run short
+        const snap = freeze(race, lap, row[0])
+        if (!snap || !snap.frozen.p || snap.frozen.wet > 0.2) continue
+        const res = advise(snap, lap, row[0], { runs, fixed })
+        if (res.error) continue
+        const first = res.best.stops[0], real = race.stops.find(x => x.Driver === row[0] && x.Lap > lap && x.Lap <= lap + SOON)
+        const w = wall[mode], say = first && first.lap <= lap + SOON
+        w.n++
+        if (real) { w.stops++; if (say) w.caught++; if (say && first.compound === real.To) w.comp++ }
+        else if (!say) w.quiet++
+      }
     }
   }
   console.log(r.name, wall.learned, wall.fixed)
@@ -70,9 +74,10 @@ if (files.every(f => fs.existsSync(f))) {
   const mean = (a, k) => a.reduce((s, x) => s + x[k], 0) / a.length
   const rate = m => {
     const t = k => all.reduce((s, a) => s + a.wall[m][k], 0)
-    return { decisions: t('n'), within2: t('w2') / t('n'), within5: t('w5') / t('n'), compound: t('comp') / t('n') }
+    const n = t('n'), stops = t('stops'), stays = n - stops
+    return { decisions: n, stops, right: (t('caught') + t('quiet')) / n, caught: t('caught') / stops, quiet: t('quiet') / stays, compound: t('comp') / t('caught'), alwaysStay: stays / n }
   }
-  const out = { lead: LEAD, runs, learned: rate('learned'), fixed: rate('fixed'),
+  const out = { soon: SOON, runs, learned: rate('learned'), fixed: rate('fixed'),
     field: { learned: mean(rows('learned'), 'rps'), fixed: mean(rows('fixed'), 'rps'), hold: mean(rows('learned'), 'hold') } }
   fs.writeFileSync(path.join(dir, 'backtest.json'), JSON.stringify(out))
   console.log(JSON.stringify(out, null, 1))

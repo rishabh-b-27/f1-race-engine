@@ -39,7 +39,7 @@ export function passChance(circuit, delta, gap) {
 
 const LETTER = { S: 'SOFT', M: 'MEDIUM', H: 'HARD', I: 'INTERMEDIATE', W: 'WET' }
 // Longest sensible stint on each compound before the tyre is beyond use (assumption).
-export const LIFE = { SOFT: 28, MEDIUM: 40, HARD: 52, INTERMEDIATE: 40, WET: 40 }
+export const LIFE = { SOFT: 28, MEDIUM: 40, HARD: 52, INTERMEDIATE: 45, WET: 40 }
 const SC_PIT_FACTOR = 0.55, VSC_PIT_FACTOR = 0.7, SC_GAP = 0.9, DIRTY_AIR = 0.25
 
 export function rng(seed) {
@@ -70,30 +70,44 @@ export function paramsAt(race, lap) {
   return best === null ? null : race.params[best]
 }
 
+// The same fit with tyre wear steadied by 2022-24 (src/v2/tyres.py). Used for planning ahead.
+export function planParams(race, lap) {
+  const p = paramsAt(race, lap)
+  return p && p.plan ? { ...p, ...p.plan, live: p } : p
+}
+
 export function lapTime(p, code, compound, age, lap, wet) {
   const slick = !WET.includes(compound)
   return p.base + (p.driver[code] ?? 0) + (p.offset[compound] ?? 0) + (p.deg[compound] ?? 0) * age +
     (p.quad[compound] ?? 0) * age * age + p.lapSlope * lap + (slick ? p.slickWet * wet : p.wetDry * (1 - wet))
 }
 
-// Race state at the end of `lap`: who is running, where, on what.
+// Race state at the end of `lap`: who is running, where, on what. Never reads a later lap.
 export function stateAt(race, lap) {
+  if (race.frozen) return race.frozen
   const rows = race.laps[lap] || []
-  const p = paramsAt(race, lap)
   const cars = rows.filter(r => r[1] !== null && r[2] !== null).map(r => ({
     code: r[0], pos: r[1], t: r[2], compound: LETTER[r[5]] || 'MEDIUM', age: r[6] ?? 1,
     stops: r[9], rule: r[10], pitting: r[7],
   }))
-  // A car entering the pits at the end of this lap already has its stop under way.
-  const next = new Map((race.laps[lap + 1] || []).map(r => [r[0], r]))
-  for (const c of cars) if (c.pitting && next.has(c.code)) {
-    c.compound = LETTER[next.get(c.code)[5]] || c.compound
-    c.age = 0; c.stops += 1; c.inPit = true
-  }
   cars.sort((a, b) => a.pos - b.pos)
-  const wet = race.wetShare?.[lap] ?? 0
-  return { lap, total: race.totalLaps, cars, p, wet, hazard: race.hazard, passDelta: race.passDelta, circuit: race.circuit,
-    minStops: race.minStops || 0, maxStint: race.maxStint || 99, state: race.state?.[lap] || 'GREEN' }
+  const s = { lap, total: race.totalLaps, cars, p: planParams(race, lap), wet: race.wetShare?.[lap] ?? 0, hazard: race.hazard,
+    passDelta: race.passDelta, circuit: race.circuit, minStops: race.minStops || 0, maxStint: race.maxStint || 99, state: race.state?.[lap] || 'GREEN' }
+  return finishStops(s)
+}
+
+// A car entering the pits has its stop under way, but its next tyre is not known until it comes out:
+// assume the likeliest one.
+export function finishStops(s) {
+  const wet = s.wet > 0.3
+  for (const c of s.cars) if (c.pitting) {
+    if (!wet && DRY.includes(c.compound)) {
+      const o = B ? tyreOdds(c.compound, c.rule ? 0 : 1, (s.total - s.lap) / s.total) : null
+      c.compound = o ? DRY[o.indexOf(Math.max(...o))] : c.compound === 'HARD' ? 'MEDIUM' : 'HARD'
+    }
+    c.age = 0; c.stops += 1; c.rule = true; c.inPit = true; c.guess = true
+  }
+  return s
 }
 
 const dryRace = s => s.cars.every(c => !WET.includes(c.compound)) && s.wet < 0.3
@@ -151,7 +165,8 @@ export function rivalPlan(s, car) {
   return best || [{ lap: Math.min(s.lap + 1, s.total - 1), compound: car.compound === 'HARD' ? 'MEDIUM' : 'HARD' }]
 }
 
-const degLoss = (p, c) => (p.deg[c.compound] ?? 0) * c.age + (p.quad[c.compound] ?? 0) * c.age * c.age
+// The pit-stop model was trained on the live fit's wear, so it keeps reading that.
+const degLoss = (q, c) => { const p = q.live || q; return (p.deg[c.compound] ?? 0) * c.age + (p.quad[c.compound] ?? 0) * c.age * c.age }
 const needsStop = (s, c) => !c.rule || c.stops < s.minStops
 
 // The most likely plan for a rival: it stops once the chance it has already stopped passes one half.
@@ -179,8 +194,10 @@ export function simulate(s, plans, rand, opts = {}) {
   const cars = s.cars.map(c => ({ ...c, plan: plans[c.code] || [], auto: learned && dry && c.code !== opts.me, press: 0, done: 0, t: c.t + (c.inPit ? 0.6 * p.pitLoss : 0) }))
   let sc = 0, vsc = 0, wet = s.wet
   const events = []
+  let forced = opts.forceSC
   for (let n = s.lap + 1; n <= s.total; n++) {
-    if (!opts.calm && sc === 0 && vsc === 0) {
+    if (forced) { sc = 4; forced = false; events.push(['SC', n]) }
+    else if (!opts.calm && sc === 0 && vsc === 0) {
       const u = rand()
       if (u < s.hazard.sc) { sc = Math.max(2, Math.round(s.hazard.scLaps + rand.normal())); events.push(['SC', n]) }
       else if (u < s.hazard.sc + s.hazard.vsc) { vsc = Math.max(1, Math.round(s.hazard.vscLaps + 0.5 * rand.normal())); events.push(['VSC', n]) }
@@ -287,7 +304,7 @@ function candidates(s, car, extra = []) {
 
 // Search the driver's best plan from this lap. Common random numbers across plans,
 // so differences come from the strategy, not from luck in the draws.
-export function advise(race, lap, code, { runs = 300, shortlist = 8, seed = 7, actual = null, fixed = false } = {}) {
+export function advise(race, lap, code, { runs = 300, shortlist = 8, seed = 7, fixed = false } = {}) {
   const s = stateAt(race, lap)
   if (!s.p) return { error: 'The pace model needs a few clean laps before it can advise.' }
   const me = s.cars.find(c => c.code === code)
@@ -295,8 +312,7 @@ export function advise(race, lap, code, { runs = 300, shortlist = 8, seed = 7, a
   if (lap >= s.total - 1) return { error: 'The race is effectively over.' }
   const plans = {}
   for (const c of s.cars) if (c.code !== code) plans[c.code] = fixed ? rivalPlan(s, c) : expectedPlan(s, c)
-  const extra = actual ? [actual] : []
-  let pool = candidates(s, me, extra)
+  let pool = candidates(s, me)
   if (!pool.length) {
     // Late in a race with stops still owed (Monaco 2025), or tyres already past their life: allow short stints.
     const short = []
@@ -314,10 +330,6 @@ export function advise(race, lap, code, { runs = 300, shortlist = 8, seed = 7, a
     return { stops, calm: mine.finish, time: mine.t }
   }).sort((a, b) => a.time - b.time)
   const keep = scored.slice(0, shortlist)
-  if (actual && !keep.some(k => JSON.stringify(k.stops) === JSON.stringify(actual))) {
-    const a = scored.find(k => JSON.stringify(k.stops) === JSON.stringify(actual))
-    if (a) keep.push(a)
-  }
   // Stage 2: Monte Carlo with safety cars, weather drift and lap-time noise.
   const results = keep.map(k => ({ ...k, finishes: [], times: [] }))
   const scSeen = []
@@ -340,7 +352,6 @@ export function advise(race, lap, code, { runs = 300, shortlist = 8, seed = 7, a
     k.dist = Array.from({ length: s.cars.length }, (_, j) => k.finishes.filter(f => f === j + 1).length / n)
     k.meanTime = k.times.reduce((a, b) => a + b, 0) / n
     k.label = describe(k.stops)
-    k.isActual = actual && JSON.stringify(k.stops) === JSON.stringify(actual)
   }
   // Plans within a tenth of a place are a tie on position, so the faster one wins it.
   const top = Math.min(...results.map(k => k.expected))
@@ -371,6 +382,78 @@ export function rejoin(s, code) {
   for (const c of others) if (c.t < t) pos++
   const ahead = others.filter(c => c.t < t).at(-1), behind = others.find(c => c.t >= t)
   return { pos, ahead: ahead && { code: ahead.code, gap: t - ahead.t }, behind: behind && { code: behind.code, gap: behind.t - t } }
+}
+
+// The genuinely different plans open to a driver: one per tyre sequence, each at its best timing.
+const planKey = o => o.map(x => x.compound[0]).join('')
+const summarise = (k, now, n) => {
+  const f = [...k.finishes].sort((a, b) => a - b), m = f.length, share = t => f.filter(t).length / m
+  return { stops: k.stops, window: k.window, label: describe(k.stops), expected: f.reduce((a, b) => a + b, 0) / m, meanTime: k.times.reduce((a, b) => a + b, 0) / m,
+    good: f[Math.floor(m * 0.1)], bad: f[Math.floor(m * 0.9)], pGain: share(x => x < now), pLoss: share(x => x > now), pWin: share(x => x === 1),
+    pPodium: share(x => x <= 3), pPoints: share(x => x <= 10), dist: Array.from({ length: n }, (_, j) => share(x => x === j + 1)) }
+}
+const rank = rows => {
+  const top = Math.min(...rows.map(k => k.expected)), tier = k => k.expected <= top + 0.1 ? 0 : 1
+  return rows.sort((a, b) => tier(a) - tier(b) || (tier(a) ? a.expected - b.expected : a.meanTime - b.meanTime))
+}
+
+export function strategyOptions(race, lap, code, { runs = 300, families = 5, seed = 7, forceSC = false, include = null, only = null } = {}) {
+  const s = stateAt(race, lap)
+  if (!s.p) return { error: 'I need a few more clean laps before I can judge pace.' }
+  const me = s.cars.find(c => c.code === code)
+  if (!me) return { error: `${code} is not running.` }
+  if (lap >= s.total - 1) return { error: 'There is no time left for another stop.' }
+  const plans = {}
+  for (const c of s.cars) if (c.code !== code) plans[c.code] = expectedPlan(s, c)
+  let pick
+  if (only) pick = only.map(stops => ({ stops }))
+  else {
+    let pool = candidates(s, me).filter(o => o.length < 2 || (o[0].lap - lap) % 3 === 1)
+    if (!pool.length) for (let a = lap + 1; a < s.total; a++) for (const c of tyreChoices(s)) if (legal(s, me, [{ lap: a, compound: c }])) pool.push([{ lap: a, compound: c }])
+    if (!pool.length) return { error: 'No legal strategy is left from here.' }
+    const best = new Map()
+    for (const stops of pool) {
+      const mine = simulate(s, { ...plans, [code]: stops }, rng(1), { calm: true, forceSC }).cars.find(c => c.code === code)
+      const k = planKey(stops), g = best.get(k) || { time: Infinity, all: [] }
+      g.all.push([stops, mine.t])
+      if (mine.t < g.time) { g.time = mine.t; g.stops = stops }
+      best.set(k, g)
+    }
+    const groups = [...best.values()].sort((a, b) => a.time - b.time)
+    pick = groups.slice(0, families)
+    const stay = best.get('')
+    if (stay && !pick.includes(stay)) pick.push(stay)
+    // First-stop laps that cost no more than a second and a half against the best one.
+    for (const g of pick) if (g.stops.length) {
+      const near = g.all.filter(([, t]) => t <= g.time + 1.5).map(([o]) => o[0].lap)
+      g.window = [Math.min(...near), Math.max(...near)]
+    }
+    const now = scoredNow(pick, best)
+    if (now) pick.push(now)
+  }
+  if (include) pick.push({ stops: include, asked: true })
+  const rows = pick.map(k => ({ ...k, all: null, finishes: [], times: [] }))
+  let sc = 0
+  for (let i = 0; i < runs; i++) for (const k of rows) {
+    const r = simulate(s, { ...plans, [code]: k.stops }, rng(seed * 100003 + i), { me: code, forceSC })
+    const mine = r.cars.find(c => c.code === code)
+    k.finishes.push(mine.finish); k.times.push(mine.t)
+    if (k === rows[0] && r.events.some(e => e[0] === 'SC' && e[1] <= lap + 10)) sc++
+  }
+  const options = rank(rows.map(k => ({ ...summarise(k, me.pos, s.cars.length), asked: k.asked, boxNow: k.stops[0]?.lap === lap + 1 })))
+  return { s, me, plans, options, pSC: sc / runs, runs }
+
+  // Always price stopping right now, since that is the live decision.
+  function scoredNow(pick, best) {
+    if (pick.some(g => g.stops[0]?.lap === lap + 1)) return null
+    const now = [...best.values()].flatMap(g => g.all).filter(([o]) => o[0]?.lap === lap + 1).sort((a, b) => a[1] - b[1])[0]
+    return now ? { stops: now[0] } : null
+  }
+}
+
+export function legalPlan(race, lap, code, stops) {
+  const s = stateAt(race, lap), me = s.cars.find(c => c.code === code)
+  return { legal: legal(s, me, stops), life: lifeOk(s, me, stops) }
 }
 
 function f1(x) { return (Math.round(x * 10) / 10).toFixed(1) }

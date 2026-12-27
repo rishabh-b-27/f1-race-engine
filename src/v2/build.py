@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from src.v2 import behaviour, circuit, combine, forecast, frame as framing
+from src.v2 import behaviour, circuit, combine, forecast, frame as framing, tyres
 from src.v2.prepare import CACHE
 from src.v2.walk import OUT as WALK
 
@@ -28,7 +28,7 @@ def r(x, n=3):
     return round(float(x), n)
 
 
-def export_race(race, pub):
+def export_race(race, pub, typical):
     ev, f, d = race["event"], race["frame"], race["drivers"]
     total = int(f["TotalLaps"].iloc[0])
     by_lap = {}
@@ -46,6 +46,8 @@ def export_race(race, pub):
                 bool(row.PitOut),
                 int(row.StopsDone),
                 bool(row.RuleSatisfied),
+                row.CarState,
+                r(row.T, 2),      # session clock at the line: lets the site know who has crossed it yet
             ]
             for row in g.sort_values("Position").itertuples()
         ]
@@ -59,6 +61,7 @@ def export_race(race, pub):
         q = pub["finish"][i]
         outlook.setdefault(lap, {})[code] = [r(q[0], 3), r(q[:3].sum(), 3), r(q[:10].sum(), 3), r(q[20], 3), r(pub["pit"][i], 3)]
     params = {}
+    clean_laps = f[f["Clean"]]
     for lap, p in race["params"].items():
         params[int(lap)] = {
             "base": r(p["base"]),
@@ -74,6 +77,9 @@ def export_race(race, pub):
             "pitSamples": p["pitSamples"],
             "cleanLaps": p["cleanLaps"],
         }
+        g = clean_laps[clean_laps["LapNumber"] <= lap].groupby("Compound")["TyreLife"].agg(["size", "mean"])
+        plan = tyres.plan(p, {c: (v["size"], v["mean"]) for c, v in g.iterrows()}, typical)
+        params[int(lap)]["plan"] = {k: {c: r(v, 5) for c, v in plan[k].items()} for k in plan}
     w = race["weather"]
     stops = framing.pit_stops(f)
     st = framing.stints(f)
@@ -264,6 +270,8 @@ def main():
     for q, b in zip(this, pub):
         y = labels(q["data"], "PositionTarget10")
         pairs.append((b["p10"][y >= 0], y[y >= 0]))
+    typical = tyres.typical([q for q in races if q["event"]["year"] < YEAR])
+    print("typical tyres (% of a lap)", {c: {k: round(float(v), 4) for k, v in typical[c].items()} for c in tyres.DRY}, "from", typical["laps"], "laps")
     beh = behaviour.fit_all([q for q in races if q["event"]["year"] < YEAR], this)
 
     (OUT / "races").mkdir(parents=True, exist_ok=True)
@@ -278,7 +286,7 @@ def main():
     if ablation.exists():
         season["ablation"] = json.loads(ablation.read_text())
     for q, b in zip(this, pub):
-        payload = export_race(q, b)
+        payload = export_race(q, b, typical)
         slug = f"{q['event']['round']:02d}"
         (OUT / "races" / f"{slug}.json").write_text(json.dumps(clean(payload), separators=(",", ":"), allow_nan=False))
         winner = next((x for x in payload["drivers"] if x["finish"] == 1), None)
