@@ -1,8 +1,15 @@
+import json
+import subprocess
+from pathlib import Path
+
 import numpy as np
 import pytest
+import torch
 
-from src.v2 import circuit, forecast, frame as framing, pace_model
+from src.v2 import behaviour, circuit, combine, forecast, frame as framing, pace_model, race_net, ratings
 from tests.v2.fixture import DEG, make_session
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture(scope="module")
@@ -52,7 +59,9 @@ def test_hazards_and_forecast_features(built):
     assert hz["sc"] > circuit.GENERIC_HAZARD["sc"] * 0.5
     drivers = framing.driver_table(s)
     params = pace_model.checkpoints(f, pace_model.GENERIC_PRIOR)
-    feat = forecast.features(f, drivers, params, {"D00": 1800})
+    codes = list(drivers["Driver"])
+    rating = {d: {"car": 0.0, "skill": 0.0, "sd": 0.3} for d in codes}
+    feat = forecast.features(f, drivers, params, rating, {d: 0.1 for d in codes}, {"location": "Testville"})
     data = forecast.with_target(feat, drivers)
     data = data[data["PositionTarget10"].notna()]
     assert set(forecast.FEATURES) <= set(data.columns)
@@ -64,3 +73,57 @@ def test_wet_share_from_field(built):
     f, w = framing.build_frame(s)
     assert w.loc[w["LapNumber"] < 25, "Rainfall"].sum() == 0
     assert w.loc[w["LapNumber"] > 40, "Rainfall"].all()
+
+
+def _toy_net():
+    torch.manual_seed(0)
+    x = torch.randn(1, 6, 12, 2 * len(forecast.FEATURES))
+    return race_net.RaceNet().eval(), x, torch.ones(1, 6, 12, dtype=torch.bool)
+
+
+def test_race_net_cannot_see_the_future():
+    net, x, present = _toy_net()
+    changed = x.clone()
+    changed[:, :, 7:] += 5
+    for a, b in zip(net(x, present), net(changed, present)):
+        assert torch.allclose(a[:, :, :7], b[:, :, :7], atol=1e-5)
+        assert not torch.allclose(a[:, :, 7:], b[:, :, 7:], atol=1e-3)
+
+
+def test_race_net_does_not_care_about_car_order():
+    net, x, present = _toy_net()
+    order = torch.tensor([3, 0, 5, 1, 4, 2])
+    assert torch.allclose(net(x, present)[0][:, order], net(x[:, order], present)[0], atol=1e-5)
+
+
+def test_kalman_filter_separates_driver_from_car():
+    rng = np.random.default_rng(0)
+    car, skill = {"A": -0.6, "B": 0.0, "C": 0.6}, {"p": -0.3, "q": 0.1, "r": 0.0, "s": 0.0, "t": 0.1, "u": 0.1}
+    weekends = []
+    for k in range(40):
+        teams = dict(zip("pqrstu", "AABBCC")) if k < 20 else dict(zip("pqrstu", "CABABC"))  # drivers swap cars
+        lap = lambda: {d: car[t] + skill[d] + rng.normal(0, 0.1) for d, t in teams.items()}
+        weekends.append({"season": 2020, "entries": teams, "quali": lap(), "race": lap()})
+    belief = ratings.run(weekends)[0][-1]
+    assert min(belief, key=lambda d: belief[d]["skill"]) == "p"
+
+
+def test_sinkhorn_gives_each_place_to_one_car():
+    p = np.random.default_rng(0).dirichlet(np.ones(21) * 0.3, 20)
+    out = combine.sinkhorn(p, np.ones(20), rounds=200)
+    assert np.allclose(out.sum(1), 1) and (out[:, :20].sum(0) < 1.02).all()
+
+
+@pytest.mark.skipif(not (ROOT / "docs/data/behaviour.json").exists(), reason="needs built data")
+def test_browser_and_python_models_agree():
+    b = json.loads((ROOT / "docs/data/behaviour.json").read_text())
+    js = """import fs from 'node:fs'; import * as s from './docs/js/strategist.js'
+    s.setBehaviour(JSON.parse(fs.readFileSync('docs/data/behaviour.json')))
+    console.log(JSON.stringify([s.pitChance({age: 17, compound: 'HARD', stops: 1}, 41, 57, 1, 0, 1, 0.6, 0.1), s.passChance('monaco', 0.8, 0.7)]))"""
+    got = json.loads(subprocess.run(["node", "--input-type=module", "-e", js], cwd=ROOT, capture_output=True, text=True, check=True).stdout)
+    one = lambda v: np.array([v], float)
+    x = behaviour.pit_design(one(17), np.array(["HARD"]), one(41), one(57), one(1), one(0), one(1), one(1), one(0.6), one(0.1))[0]
+    y = behaviour.pass_design(one(0.8), one(0.7))[0]
+    sig = lambda z: 1 / (1 + np.exp(-z))
+    assert got[0] == pytest.approx(sig(x @ list(b["pit"].values())), abs=1e-6)
+    assert got[1] == pytest.approx(sig(y @ list(b["pass"]["terms"].values()) + b["pass"]["circuits"]["monaco"]), abs=1e-6)

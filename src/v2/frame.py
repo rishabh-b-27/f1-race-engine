@@ -75,9 +75,25 @@ def weather_by_lap(session, laps):
     return merged.drop(columns="T")
 
 
+def fill_tyre_gaps(f):
+    """
+    Timing feeds sometimes drop tyre data (Miami 2025 lost laps 1-24). Tyre age is
+    rebuilt from pit exits, which survive the outage. The compound stays UNKNOWN.
+    """
+    f = f.sort_values(["Driver", "LapNumber"]).reset_index(drop=True)
+    if f["TyreLife"].notna().all():
+        return f
+    run = f.groupby("Driver")["PitOut"].cumsum()
+    f["TyreLife"] = f["TyreLife"].fillna(f.groupby(["Driver", run]).cumcount() + 1.0)
+    gap = f.groupby("Driver")["Stint"].transform(lambda s: s.isna().any())
+    f.loc[gap, "Stint"] = run[gap] + 1.0
+    return f
+
+
 def build_frame(session):
     laps = session.laps.copy()
     total = int(session.total_laps or laps["LapNumber"].max())
+    final = int(getattr(session, "final_lap", None) or total)
 
     f = pd.DataFrame(
         {
@@ -96,6 +112,7 @@ def build_frame(session):
             "IsAccurate": laps["IsAccurate"].fillna(False).astype(bool),
         }
     )
+    f = fill_tyre_gaps(f)
     f = f.sort_values(["LapNumber", "Driver"]).reset_index(drop=True)
 
     # Lap-level race state: the most common state across cars on that lap.
@@ -115,6 +132,7 @@ def build_frame(session):
 
     f["LapsRemaining"] = total - f["LapNumber"]
     f["TotalLaps"] = total
+    f["FinalLap"] = final
 
     # Stops and the two-dry-compound rule, from each driver's own history.
     f = f.sort_values(["Driver", "LapNumber"]).reset_index(drop=True)
@@ -123,9 +141,8 @@ def build_frame(session):
     for _, g in f.groupby("Driver", sort=False):
         seen = set()
         for c in g["Compound"]:
-            if c in DRY or c in WET:
-                seen.add(c)
-            dry = len(seen & set(DRY))
+            seen.add(c)
+            dry = len(seen - set(WET))
             used.append(2 if (seen & set(WET)) else dry)
     f["DryCompoundsUsed"] = used
     f["RuleSatisfied"] = f["DryCompoundsUsed"] >= 2

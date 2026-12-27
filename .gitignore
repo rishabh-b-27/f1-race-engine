@@ -29,3 +29,5 @@ build/
 .fastf1-cache/
 tests/v2/dev_race.json
 data/processed/
+data/archive/
+data/archive

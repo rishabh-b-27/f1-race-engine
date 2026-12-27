@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "f1-race-engine"
-version = "0.1.0"
+version = "2.0.0"
+dependencies = ["numpy", "pandas", "scipy", "scikit-learn", "lightgbm", "torch", "pyyaml", "fastf1"]
 
 [tool.setuptools.packages.find]
 where = ["."]

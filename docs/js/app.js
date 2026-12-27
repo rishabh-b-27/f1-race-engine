@@ -32,6 +32,7 @@ async function route() {
     const m = h.match(/^#\/race\/(\d+)(?:\/(\w+))?(?:\/(\d+))?/)
     if (m) return raceView(m[1], m[2], m[3] && +m[3])
     if (h.startsWith('#/model')) return modelView()
+    if (h.startsWith('#/drivers')) return driversView()
     seasonView()
   } catch (err) {
     app.innerHTML = `<div class="empty">${esc(err.message)}</div>`
@@ -43,39 +44,27 @@ window.addEventListener('hashchange', route)
 /* ---------------- season ---------------- */
 function avg(rows, k) { return rows.length ? rows.reduce((a, b) => a + b[k], 0) / rows.length : NaN }
 
+const row = k => season.board.find(b => b.key === k)
+
 function seasonView() {
   navOn('season')
-  const v = season.validation || [], v1 = season.v1 || []
-  const laps = season.races.reduce((a, r) => a + r.laps, 0)
+  const e = row('ensemble'), v1 = row('v1'), base = row('persist10'), n = season.perRace.length, fin = season.finish
   app.innerHTML = `
   <section class="hero">
     <div><h3>${season.year} season · ${season.races.length} races</h3>
-      <h1>Every lap of the ${season.year} season, modelled.</h1>
-      <p class="lead">A lap-by-lap race engine built on live timing data. It refits tyre degradation, pace, pit loss and weather effects as each race unfolds, forecasts where every driver will be ten laps later, and runs a Monte Carlo strategist that calls the pit stop for any driver you pick.</p>
+      <h1>Every 2025 race, forecast before the model saw it.</h1>
+      <p class="lead">A neural network that watches all 20 cars at once, trained on 2022–24 and then walked through ${season.year} one race at a time. Open any race, scrub to any lap, and see who it thinks will win, where each car will be in ten laps, and when to pit.</p>
     </div>
     <div class="kpis">
-      <div class="kpi"><small>Laps modelled</small><b>${laps.toLocaleString()}</b><span>pace model refitted every lap</span></div>
-      <div class="kpi"><small>Forecast log loss</small><b>${fmt(avg(v, 'logLoss'), 3)}</b><span>vs ${fmt(avg(v, 'baselineLogLoss'), 3)} persistence baseline</span></div>
-      <div class="kpi"><small>Exact class, 10 laps out</small><b>${pct(avg(v, 'accuracy'))}</b><span>${pct(avg(v, 'within1'))} within one place</span></div>
-      <div class="kpi"><small>Wet races · SC laps</small><b>${season.races.filter(r => r.wet).length} · ${season.races.reduce((a, r) => a + r.sc, 0)}</b><span>weather and safety cars in the model</span></div>
+      <div class="kpi"><small>Beats v1 in</small><b>${v1.racesWon} of ${n}</b><span>unseen races, on log loss</span></div>
+      <div class="kpi"><small>Log loss, 10 laps ahead</small><b>${fmt(e.logLoss, 3)}</b><span>v1 ${fmt(v1.logLoss, 3)} · nobody moves ${fmt(base.logLoss, 3)}</span></div>
+      <div class="kpi"><small>Right position, 10 laps ahead</small><b>${pct(e.accuracy)}</b><span>P1 to P8 each, P9 and below as one group</span></div>
+      <div class="kpi"><small>Halfway favourite wins</small><b>${pct(fin.favouriteWins[2])}</b><span>the car leading at halfway wins ${pct(fin.leaderWins[2])}</span></div>
     </div>
   </section>
   <section class="section"><div class="head"><h2>Races</h2><span class="muted">Open a race, scrub to any lap, click a driver</span></div>
     <div class="cards">${season.races.map(card).join('')}</div>
-  </section>
-  <section class="section"><div class="head"><h2>Forecast accuracy</h2><a class="muted" href="#/model">Full validation →</a></div>
-    <div class="compare">
-      <div class="metric ${bestOf(v, v1) === 'v2' ? 'best' : ''}"><small>v2 · gradient boosting + weather and pace</small><div class="v">${fmt(avg(v, 'logLoss'), 3)}</div><small>log loss · ${pct(avg(v, 'accuracy'))} exact</small></div>
-      <div class="metric ${bestOf(v, v1) === 'v1' ? 'best' : ''}"><small>v1 · calibrated random forest</small><div class="v">${v1.length ? fmt(avg(v1, 'logLoss'), 3) : '–'}</div><small>log loss · ${v1.length ? pct(avg(v1, 'accuracy')) : '–'} exact</small></div>
-      <div class="metric ${bestOf(v, v1) === 'base' ? 'best' : ''}"><small>Baseline · position persists</small><div class="v">${fmt(avg(v, 'baselineLogLoss'), 3)}</div><small>log loss · ${pct(avg(v, 'baselineAccuracy'))} exact</small></div>
-    </div>
-    <p class="note">Each race scored by a model trained only on the races before it (rounds 3–${season.races.length}). Lower log loss is better.</p>
   </section>`
-}
-
-function bestOf(v, v1) {
-  const s = { v2: avg(v, 'logLoss'), v1: v1.length ? avg(v1, 'logLoss') : Infinity, base: avg(v, 'baselineLogLoss') }
-  return Object.entries(s).sort((a, b) => a[1] - b[1])[0][0]
 }
 
 function card(r) {
@@ -101,7 +90,10 @@ async function raceView(slug, code, lap) {
   view.slug = slug
   view.lap = Math.min(lap || Math.max(...Object.keys(race.params).map(Number).filter(k => k <= Math.round(race.totalLaps * 0.4)), 3), race.totalLaps)
   view.sel = code || rowsAt(view.lap)[0]?.[0]
-  if (!view.worker) view.worker = new Worker('js/worker.js', { type: 'module' })
+  if (!view.worker) {
+    view.worker = new Worker('js/worker.js', { type: 'module' })
+    view.worker.postMessage({ type: 'behaviour', behaviour: await getJSON('data/behaviour.json') })
+  }
   view.worker.postMessage({ type: 'race', race })
   view.worker.onmessage = e => { if (e.data.id === view.reqId) renderAdvice(e.data.res) }
   const winner = race.drivers.find(d => d.finish === 1)
@@ -119,6 +111,7 @@ async function raceView(slug, code, lap) {
   <div class="racegrid">
     <div class="panel tower" id="tower"></div>
     <div class="charts">
+      <div class="panel chart"><h3>Chance of winning, lap by lap</h3><div id="winChart"></div><p class="note">Each point uses only laps already driven, from a model that had not seen this race.</p></div>
       <div class="panel chart"><h3>Positions</h3><div id="posChart"></div><div class="legend"><span><i style="background:rgba(255,176,32,.25)"></i>Safety Car</span><span><i style="background:rgba(212,160,23,.13)"></i>Virtual Safety Car</span><span><i style="background:rgba(45,140,255,.25)"></i>Rain</span></div></div>
       <div class="panel chart"><h3 id="paceTitle">Lap times vs pace model</h3><div id="paceChart"></div><div class="legend"><span><i style="background:var(--text)"></i>Actual lap</span><span><i style="background:var(--accent)"></i>Model, fitted on laps so far</span></div></div>
       <div class="panel chart"><h3>Tyre strategies</h3><div id="tyreChart"></div><div class="legend">${['SOFT', 'MEDIUM', 'HARD', 'INTERMEDIATE', 'WET'].map(c => `<span><i style="background:${TYRE[FULL[c]]}"></i>${c[0] + c.slice(1).toLowerCase()}</span>`).join('')}</div></div>
@@ -230,6 +223,7 @@ function drawStatic() {
     $('#posChart').innerHTML = `<svg viewBox="0 0 ${W} ${H}" id="posSvg">${shade(x, top, H - top - bot)}${ticks}${xt.join('')}${lines.join('')}${ends}<line id="cur1" y1="${top}" y2="${H - bot}" stroke="#fff" stroke-opacity=".5" stroke-dasharray="3 3"/></svg>`
     $('#posSvg').querySelectorAll('polyline').forEach(p => p.onclick = () => select(p.dataset.code))
   }
+  drawWin()
   // Tyres
   {
     const order = [...race.drivers].sort((a, b) => (a.finish ?? 99) - (b.finish ?? 99))
@@ -256,6 +250,29 @@ function drawStatic() {
     $('#wxChart').innerHTML = `<svg viewBox="0 0 ${W} ${H}">${shade(x, top, H - top - bot)}${wet}${yt}<polyline points="${line('air')}" fill="none" stroke="#8fa3b8" stroke-width="1.6"/><polyline points="${line('track')}" fill="none" stroke="var(--accent)" stroke-width="2"/><line id="cur3" y1="${top}" y2="${H - bot}" stroke="#fff" stroke-opacity=".5" stroke-dasharray="3 3"/></svg>`
   }
   drawPace()
+}
+
+function drawWin() {
+  const race = view.race, T = race.totalLaps, H = 260, L = 40, R = 44, top = 10, bot = 24
+  const x = l => L + (l - 1) / (T - 1) * (W - L - R), y = v => top + (1 - v) * (H - top - bot)
+  const at = (l, c) => race.outlook[l]?.[c]?.[0]
+  const laps = Object.keys(race.outlook).map(Number)
+  const peak = race.drivers.map(d => [d, Math.max(...laps.map(l => at(l, d.code) ?? 0))])
+  const shown = peak.filter(([d, m]) => m >= 0.06 || d.code === view.sel).map(p => p[0])
+  shown.sort((a, b) => (a.code === view.sel) - (b.code === view.sel))
+  const seen = {}
+  const lines = shown.map(d => {
+    const mate = seen[d.color]; seen[d.color] = true       // team mates share a colour: dash the second
+    const pts = laps.filter(l => at(l, d.code) !== undefined).map(l => `${x(l).toFixed(1)},${y(at(l, d.code)).toFixed(1)}`)
+    return `<polyline data-code="${d.code}" points="${pts.join(' ')}" fill="none" stroke="${esc(d.color)}" stroke-width="${d.code === view.sel ? 3.4 : 2}" ${mate ? 'stroke-dasharray="6 4"' : ''} opacity="${d.code === view.sel ? 1 : 0.8}" style="cursor:pointer"><title>${d.code}</title></polyline>`
+  })
+  const ends = shown.map(d => [d, at(Math.max(...laps), d.code)]).filter(e => e[1] !== undefined && (e[1] > 0.04 || e[0].code === view.sel)).sort((a, b) => b[1] - a[1])
+  let last = -99
+  const labels = ends.map(([d, v]) => { last = Math.max(y(v) + 4, last + 12); return `<text x="${W - R + 6}" y="${last}" style="fill:${esc(d.color)}">${d.code}</text>` }).join('')
+  const yt = [0, 0.5, 1].map(v => `<text x="${L - 8}" y="${y(v) + 4}" text-anchor="end">${v * 100}%</text><line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)"/>`).join('')
+  const xt = []; for (let l = 10; l <= T; l += 10) xt.push(`<text x="${x(l)}" y="${H - 6}" text-anchor="middle">${l}</text>`)
+  $('#winChart').innerHTML = `<svg viewBox="0 0 ${W} ${H}">${shade(x, top, H - top - bot)}${yt}${xt.join('')}${lines.join('')}${labels}<line id="cur5" y1="${top}" y2="${H - bot}" stroke="#fff" stroke-opacity=".5" stroke-dasharray="3 3"/></svg>`
+  $('#winChart').querySelectorAll('polyline').forEach(p => p.onclick = () => select(p.dataset.code))
 }
 
 function drawPace() {
@@ -289,25 +306,23 @@ function drawPace() {
 function drawCursor() {
   const T = view.race.totalLaps, l = view.lap
   const set = (id, L, R, off = 0) => { const e = document.getElementById(id); if (e) { const v = L + (l - 1 + off) / (T - 1 + off * 0) * (W - L - R); e.setAttribute('x1', v); e.setAttribute('x2', v) } }
-  set('cur1', 34, 44); set('cur3', 34, 10); set('cur4', 44, 10)
+  set('cur1', 34, 44); set('cur3', 34, 10); set('cur4', 44, 10); set('cur5', 40, 44)
   const e = document.getElementById('cur2'); if (e) { const v = 44 + (l - 0.5) / T * (W - 54); e.setAttribute('x1', v); e.setAttribute('x2', v) }
 }
 
 function renderForecast() {
   const race = view.race, code = view.sel, lap = view.lap
-  const p = race.forecast?.[lap]?.[code]
+  const raw = race.forecast?.[lap]?.[code], o = race.outlook?.[lap]?.[code]
+  const probs = o ? `<h3>Race result, from here</h3><div class="probs"><div><small>Win</small><b>${pct(o[0])}</b></div><div><small>Podium</small><b>${pct(o[1])}</b></div><div><small>Points</small><b>${pct(o[2])}</b></div><div><small>Retire</small><b>${pct(o[3])}</b></div></div>
+    <p class="note">Chance of stopping in the next 3 laps: ${pct(o[4])}</p>` : ''
+  if (!raw) { $('#fc').innerHTML = probs + `<p class="note">${o ? 'Fewer than 10 laps left, so there is no 10-lap forecast.' : 'This driver is not running.'}</p>`; return }
   const later = (race.laps[lap + 10] || []).find(r => r[0] === code)
-  let outcome = null
-  if (lap + 10 <= race.totalLaps) {
-    if (later && later[1]) outcome = Math.min(later[1], 9)
-    else if (driver(code)?.status && !/finish|lapped|\+/i.test(driver(code).status)) outcome = 10
-  }
-  if (!p) { $('#fc').innerHTML = `<h3>Position in 10 laps</h3><p class="muted">No forecast at this lap (fewer than 10 laps left, or the driver is not running).</p>`; return }
-  const mx = Math.max(...p)
-  const top = p.indexOf(mx)
-  $('#fc').innerHTML = `<h3>Position in 10 laps · lap ${lap + 10}</h3>
-    <div class="fc">${p.map((v, i) => `<div class="${outcome === i + 1 ? 'hit' : ''}" title="${CLASS_LABEL[i]} ${pct(v)}"><small>${v >= 0.05 ? pct(v) : ''}</small><i style="height:${Math.max(2, v / mx * 70)}px"></i><small>${CLASS_LABEL[i]}</small></div>`).join('')}</div>
-    <p class="note">Most likely ${CLASS_LABEL[top]} (${pct(mx)}).${outcome ? ` Actual: <b style="color:var(--good)">${CLASS_LABEL[outcome - 1]}</b>.` : ''} Model trained on the other ${season.races.length - 1} races.</p>`
+  const outcome = later && later[1] ? Math.min(later[1], 9) : driver(code)?.status === 'Retired' ? 10 : null
+  const p = raw.slice(0, 10), set = raw[10], mx = Math.max(...p), top = p.indexOf(mx)
+  const range = CLASS_LABEL.filter((_, i) => set >> i & 1)
+  $('#fc').innerHTML = probs + `<h3 style="margin-top:18px">Position on lap ${lap + 10}</h3>
+    <div class="fc">${p.map((v, i) => `<div class="${outcome === i + 1 ? 'hit' : ''} ${set >> i & 1 ? '' : 'faint'}" title="${CLASS_LABEL[i]} ${pct(v)}"><small>${v >= 0.05 ? pct(v) : ''}</small><i style="height:${Math.max(2, v / mx * 60)}px"></i><small>${CLASS_LABEL[i]}</small></div>`).join('')}</div>
+    <p class="note">90% range: ${range.join(', ')}. ${outcome ? `Actual: <b style="color:var(--good)">${CLASS_LABEL[outcome - 1]}</b>.` : ''}</p>`
 }
 
 /* strategist */
@@ -356,57 +371,78 @@ function renderAdvice(res) {
   <table class="opts"><tr><th>Plan from here</th><th style="text-align:right">Exp.</th><th style="text-align:right">Gain</th><th>Finish spread</th></tr>
   ${res.options.slice(0, 7).concat(actual && res.options.indexOf(actual) >= 7 ? [actual] : []).map((o, i) => `<tr class="${i === 0 ? 'best' : ''}"><td>${esc(o.label)}${o.isActual ? '<span class="act">TEAM</span>' : ''}</td><td class="n">P${fmt(o.expected)}</td><td class="n">${pct(o.pGain)}</td><td><div class="dist">${o.dist.map((v, j) => `<i style="height:${Math.max(1, v / Math.max(...o.dist) * 22)}px;${j + 1 === res.now ? 'background:#fff' : ''}"></i>`).join('')}</div></td></tr>`).join('')}
   </table>
-  <p class="note">${res.options.length} shortlisted plans × 300 simulated races each, with safety cars, weather drift and lap-time noise. Rivals follow their cheapest legal plan. Pace, degradation and pit loss are fitted on laps 1–${res.lap} only.</p>`
+  <p class="note">${res.options.length} shortlisted plans × 300 simulated races each, with safety cars, weather drift and lap-time noise. Rivals pit and pass the way teams did in 2022–24. Retirements are not simulated. Pace, degradation and pit loss are fitted on laps 1–${res.lap} only.</p>`
+}
+
+/* ---------------- drivers ---------------- */
+function driversView() {
+  navOn('drivers')
+  const last = season.ratings.at(-1), first = season.ratings[0]
+  const color = {}
+  for (const r of season.races) if (r.winner) color[r.winner.team] = r.winner.color
+  const list = Object.entries(last.drivers).map(([d, [skill, sd, car, team]]) => ({ d, skill: -skill, sd, car: -car, team })).sort((a, b) => b.skill - a.skill)
+  const H = 520, L = 60, R = 30, top = 20, bot = 46
+  const xs = list.map(z => z.car), ys = list.map(z => z.skill)
+  const lo = a => Math.min(...a) - 0.12, hi = a => Math.max(...a) + 0.12
+  const x = v => L + (v - lo(xs)) / (hi(xs) - lo(xs)) * (W - L - R), y = v => top + (hi(ys) - v) / (hi(ys) - lo(ys)) * (H - top - bot)
+  const dots = list.map(z => `<circle cx="${x(z.car)}" cy="${y(z.skill)}" r="6" fill="${z === list[0] ? 'var(--accent)' : '#7f8c9a'}"><title>${z.d} · ${z.team}</title></circle><text x="${x(z.car) + 10}" y="${y(z.skill) + 4}" style="fill:var(--text)">${z.d}</text>`).join('')
+  const bar = list.map((z, i) => `<tr><td>${i + 1}. ${z.d} <span class="muted">${esc(z.team)}</span></td><td>${z.skill >= 0 ? '+' : ''}${fmt(z.skill, 2)}%</td><td class="muted">±${fmt(1.64 * z.sd, 2)}</td><td>${z.car >= 0 ? '+' : ''}${fmt(z.car, 2)}%</td></tr>`).join('')
+  app.innerHTML = `<section class="hero" style="grid-template-columns:1fr;padding-bottom:10px"><div><h3>Before the ${esc(last.race)}</h3><h1>Driver or car?</h1>
+    <p class="lead">A Kalman filter splits every weekend's pace into two parts. Team mates share a car, so the gap between them is the driver. It starts from zero in 2022 and is given no opinions about anyone.</p></div></section>
+  <section class="section two"><div class="panel chart"><h3>Up is a faster driver, right is a faster car</h3><svg viewBox="0 0 ${W} ${H}">
+    <line x1="${x(0)}" x2="${x(0)}" y1="${top}" y2="${H - bot}" stroke="var(--line2)"/><line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" stroke="var(--line2)"/>
+    <text x="${W - R}" y="${H - 14}" text-anchor="end">faster car →</text><text x="${L}" y="${H - 14}">← slower car</text><text x="${L - 40}" y="${top + 4}">faster ↑</text>${dots}</svg></div>
+    <div class="panel" style="overflow:auto"><table class="tbl"><tr><th>Driver</th><th>Skill</th><th>90% range</th><th>Car</th></tr>${bar}</table><p class="note">Percent of lap time against this grid's average. 0.1% is about a tenth of a second a lap. It measures one-lap and race pace only, not racecraft or consistency.</p></div></section>`
 }
 
 /* ---------------- model ---------------- */
 async function modelView() {
   navOn('model')
-  const v = season.validation || [], v1 = season.v1 || [], imp = season.importance || []
+  const b = [...season.board].sort((x, y) => x.logLoss - y.logLoss), worst = Math.max(...b.map(x => x.logLoss)), v1 = row('v1'), n = season.perRace.length
   let bt = null
   try { bt = await getJSON('data/backtest.json') } catch { }
-  const v1by = Object.fromEntries(v1.map(x => [x.race, x]))
-  const maxImp = Math.max(...imp.map(x => x.importance), 1e-9)
-  app.innerHTML = `<section class="hero" style="grid-template-columns:1fr"><div><h3>How the engine works</h3><h1>Model and validation</h1>
-  <p class="lead">Every number on this site is computed from FastF1 timing data with no look-ahead: within a race, the pace model at lap N only sees laps 1 to N; across races, chronological scores only use earlier races.</p></div></section>
-  <section class="section"><div class="head"><h2>Forecast: position 10 laps ahead</h2></div>
-  <div class="compare">
-    <div class="metric best"><small>v2 log loss</small><div class="v">${fmt(avg(v, 'logLoss'), 3)}</div><small>${pct(avg(v, 'accuracy'))} exact · ${pct(avg(v, 'within1'))} within one place</small></div>
-    <div class="metric"><small>v1 log loss</small><div class="v">${v1.length ? fmt(avg(v1, 'logLoss'), 3) : '–'}</div><small>${v1.length ? pct(avg(v1, 'accuracy')) + ' exact' : ''}</small></div>
-    <div class="metric"><small>Persistence baseline</small><div class="v">${fmt(avg(v, 'baselineLogLoss'), 3)}</div><small>${pct(avg(v, 'baselineAccuracy'))} exact</small></div>
-  </div>
-  <div class="panel" style="margin-top:14px;overflow:auto"><table class="tbl"><tr><th>Race (trained on earlier rounds)</th><th>Samples</th><th>v2 log loss</th><th>v1 log loss</th><th>Baseline</th><th>v2 exact</th><th>Within 1</th></tr>
-  ${v.map(x => { const o = v1by[x.race]; const best = Math.min(x.logLoss, o?.logLoss ?? 9, x.baselineLogLoss); return `<tr><td>${esc(x.race)}</td><td>${x.samples}</td><td class="${x.logLoss === best ? 'win' : ''}">${fmt(x.logLoss, 3)}</td><td class="${o && o.logLoss === best ? 'win' : ''}">${o ? fmt(o.logLoss, 3) : '–'}</td><td class="${x.baselineLogLoss === best ? 'win' : ''}">${fmt(x.baselineLogLoss, 3)}</td><td>${pct(x.accuracy)}</td><td>${pct(x.within1)}</td></tr>` }).join('')}
-  </table></div></section>
-  ${imp.length ? `<section class="section"><div class="head"><h2>What drives the forecast</h2><span class="muted">Permutation importance on the last three races</span></div><div class="panel">${imp.slice(0, 16).map(x => `<div class="imp"><span>${esc(x.feature)}</span><div class="b" style="width:${Math.max(0.5, x.importance / maxImp * 100)}%"></div><span class="num">${fmt(x.importance, 3)}</span></div>`).join('')}</div></section>` : ''}
+  const rel = season.reliability, S = 300, m = 34, q = v => m + v * (S - m - 24), qy = v => S - m - v * (S - m - 24)
+  const beh = season.behaviour, circuits = Object.entries(season.passCircuits).sort((x, y) => x[1] - y[1])
+  const best = k => Math.min(...['ensemble', 'v1', 'persist10'].map(z => k[z].logLoss))
+  app.innerHTML = `<section class="hero" style="grid-template-columns:1fr"><div><h3>Model and results</h3><h1>${v1.racesWon} of ${n}.</h1>
+  <p class="lead">That is how many unseen ${season.year} races the new engine forecast better than v1. Every forecasting choice was made on 2024. ${season.year} was only used to keep score.</p></div></section>
+
+  <section class="section"><div class="head"><h2>Leaderboard</h2><span class="muted">Position 10 laps ahead · same rows for every model · lower is better</span></div>
+  <div class="panel">${b.map(x => `<div class="lead-row ${x.key === 'ensemble' ? 'on' : ''}"><div><b>${esc(x.name)}</b><small>${esc(x.note)}</small></div><div class="track"><i style="width:${x.logLoss / worst * 100}%"></i></div><span class="num">${fmt(x.logLoss, 3)}</span><span class="num muted">${pct(x.accuracy)} exact</span></div>`).join('')}
+  <p class="note">Log loss punishes confident wrong answers. v1 loses to assuming nobody moves. Few races is a big part of why: limited to the same 2025 races, even boosting with the new inputs only matches it. The ensemble's lead over v1 is ${fmt(v1.gap[0], 2)} to ${fmt(v1.gap[1], 2)} (95% interval, resampling races).</p></div></section>
+
+  <section class="section two"><div class="panel chart"><h3>When it says 70%, is it 70%?</h3><svg viewBox="0 0 ${S} ${S}" style="max-width:420px">
+    <line x1="${q(0)}" y1="${qy(0)}" x2="${q(1)}" y2="${qy(1)}" stroke="var(--line2)" stroke-dasharray="4 4"/>
+    <polyline fill="none" stroke="var(--accent)" stroke-width="2.4" points="${rel.map(r => `${q(r.p)},${qy(r.rate)}`).join(' ')}"/>${rel.map(r => `<circle cx="${q(r.p)}" cy="${qy(r.rate)}" r="3.6" fill="var(--accent)"/>`).join('')}
+    ${[0, 0.5, 1].map(v => `<text x="${q(v)}" y="${S - 14}" text-anchor="middle">${v * 100}%</text><text x="${m - 6}" y="${qy(v) + 4}" text-anchor="end">${v * 100}</text>`).join('')}</svg><p class="note">Across: what it said. Up: how often it happened. The dashed line is perfect.</p></div>
+   <div class="panel"><h3>Ranges you can trust</h3><p>The 90% range on each race page contained the real result <b>${(season.coverage * 100).toFixed(1)}%</b> of the time, using ${fmt(season.setSize, 1)} positions on average. The method is adaptive conformal prediction: after each race it widens or narrows itself based on its misses.</p>
+   ${season.ablation ? `<h3 style="margin-top:24px">What each part of the network adds</h3><table class="tbl"><tr><th>Scored on 2024</th><th>10 laps ahead</th><th>Final result</th></tr>${season.ablation.map((a, i) => `<tr><td>${i ? esc(a.name[0].toUpperCase() + a.name.slice(1)) : 'Full RaceNet'}</td><td>${fmt(a.pos10, 3)}</td><td>${fmt(a.finish, 3)}</td></tr>`).join('')}</table>` : ''}</div></section>
+
   ${bt ? backtestBlock(bt) : ''}
+
+  <section class="section two"><div class="panel"><h3>Hardest and easiest places to pass</h3><table class="tbl"><tr><th>Learned from 2022–24</th><th>Odds of a pass</th></tr>${[...circuits.slice(0, 5), ...circuits.slice(-5)].map(([c, v]) => `<tr><td>${esc(c)}</td><td>× ${fmt(Math.exp(v), 2)}</td></tr>`).join('')}</table><p class="note">Against an average circuit, for the same pace and gap. On ${season.year} races the pass model scores AUC ${fmt(beh.pass.auc, 2)} and the pit-stop model ${fmt(beh.pit.auc, 2)} (0.5 is guessing, 1 is perfect).</p></div>
+  <div class="panel" style="overflow:auto;max-height:520px"><h3>Race by race</h3><table class="tbl"><tr><th>Race</th><th>New</th><th>v1</th><th>Nobody moves</th></tr>${season.perRace.map(k => `<tr><td>${esc(k.race)}</td>${['ensemble', 'v1', 'persist10'].map(z => `<td class="${k[z].logLoss === best(k) ? 'win' : ''}">${fmt(k[z].logLoss, 3)}</td>`).join('')}</tr>`).join('')}</table></div></section>
+
   <section class="section prose">
-  <h2>Pace model</h2>
-  <p>At every lap the engine refits one ridge regression on that race's clean laps so far (green flag, no pit in or out lap, accurate timing):</p>
-  <pre>lap time = base + driver pace + compound offset
-          + degradation × tyre age + curvature × tyre age²
-          + lap slope × lap number          (fuel burn and track evolution)
-          + slick penalty × field wet share
-          + wet-tyre penalty × (1 − field wet share)</pre>
-  <p>The fit is pulled toward priors learned from earlier races, so a compound nobody has used yet starts from season experience and moves to this race's data as laps arrive. Pit loss is measured from green-flag stops in the race so far (in-lap plus out-lap against two predicted laps) and shrunk toward the season prior.</p>
-  <h2>Weather</h2>
-  <p>Air and track temperature, humidity, wind and rainfall are aligned to each lap at the moment the leader completed it. The share of the field on intermediates or wets is the engine's read of how wet the track is: it drives the slick and wet-tyre penalties in the pace model and the tyre choices the strategist considers.</p>
-  <h2>Position forecast</h2>
-  <p>A gradient-boosted classifier predicts each driver's position class ten laps later (P1–P8, P9 or lower, DNF), the same target as v1. v2 adds live pace from the lap-by-lap fit, projected tyre degradation over the next ten laps, teammate pace gap, gaps ahead and behind, the two-compound rule, safety-car state and weather. Race pages show leave-one-race-out forecasts; the table above is strictly chronological.</p>
-  <h2>Pitlane Strategist</h2>
-  <p>Pick any driver at any lap. The strategist plans every rival's cheapest legal strategy, enumerates the driver's one- and two-stop options, scores all of them in a deterministic race, then runs the shortlist through 300 Monte Carlo races each. Each race samples safety cars and virtual safety cars from hazards learned on earlier races, lap-time noise from the fit's residuals, and drift in track wetness. Cars cannot pass on track without a circuit-specific pace advantage; pit stops under a safety car cost 55% of a green-flag stop. Every plan uses the same random draws, so differences come from the strategy rather than luck.</p>
-  <h2>Assumptions</h2>
-  <p>Fresh sets of each compound are assumed available. Overtaking thresholds per circuit and maximum stint lengths are set by hand. Pit loss under a safety car is a fixed fraction. Retirements are not simulated. Driver Elo ratings come from an external table.</p>
+  <h2>How it works</h2>
+  <p><b>RaceNet</b> gives each car a memory of its own race (a GRU), then lets the 20 cars look at each other on every lap (self-attention). It learns three things together: position in 10 laps, final result, and whether a stop is coming. After each race it trains briefly on what just happened, then forecasts the next one.</p>
+  <p><b>Gradient boosting</b> reads the same inputs in a different way. The two are combined with weights chosen on 2024. A Sinkhorn step then makes the finish table consistent, so no place is given to two cars.</p>
+  <p><b>The pace model</b> is refitted every lap on that race's clean laps, so tyre wear, fuel and pit loss are live estimates.</p>
+  <p><b>The Pitlane Strategist</b> plays out the rest of the race hundreds of times for each plan, with safety cars, noise, and rivals who stop and pass as real teams did.</p>
+  <h2>Limits</h2>
+  <p>Fresh tyres of every type are assumed available. Maximum stint lengths and the cost of stopping under a safety car are set by hand. The strategist does not simulate retirements. Tyre types for laps 1–24 of Miami 2025 are missing from the source, so they show as “?”.</p>
   </section>`
 }
 
 function backtestBlock(bt) {
-  return `<section class="section"><div class="head"><h2>Strategist backtest</h2><span class="muted">${bt.decisions} pit decisions across ${bt.races} races</span></div>
-  <div class="compare">
-    <div class="metric best"><small>Matched the team's stop within ±2 laps</small><div class="v">${pct(bt.within2)}</div><small>${pct(bt.within5)} within ±5 laps</small></div>
-    <div class="metric"><small>Matched the compound fitted</small><div class="v">${pct(bt.compound)}</div><small>for the next stop</small></div>
-    <div class="metric"><small>Said "stop soon" five laps out</small><div class="v">${pct(bt.stopSoon)}</div><small>recommended a stop within 10 laps</small></div>
-  </div><p class="note">${esc(bt.method)}</p></section>`
+  const a = bt.learned, f = bt.fixed
+  const td = (k, label) => `<tr><td>${label}</td><td>${pct(a[k])}</td><td>${pct(f[k])}</td></tr>`
+  return `<section class="section"><div class="head"><h2>Strategist against real pit walls</h2><span class="muted">${a.decisions} real stops, called ${bt.lead} laps early</span></div>
+  <div class="panel"><table class="tbl"><tr><th></th><th>Learned rivals</th><th>Old fixed rules</th></tr>
+  ${td('within2', 'First stop within 2 laps of the team')}${td('within5', 'Within 5 laps')}${td('compound', 'Same tyre as the team')}
+  <tr><td>Finish-order error, simulating the whole field (lower is better)</td><td>${fmt(bt.field.learned, 2)}</td><td>${fmt(bt.field.fixed, 2)}</td></tr>
+  <tr><td>Same, if everyone just held position</td><td>${fmt(bt.field.hold, 2)}</td><td></td></tr></table>
+  <p class="note">Matching the team is not the same as being right: teams have data this engine does not, and they also make mistakes.</p></div></section>`
 }
 
 route()

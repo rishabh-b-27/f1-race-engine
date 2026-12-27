@@ -31,6 +31,7 @@ GENERIC_PRIOR = {
 STRENGTH = {"driver": 3.0, "offset": 25.0, "deg": 40.0, "quad": 300.0, "lapSlope": 40.0, "wet": 20.0}
 
 MIN_CLEAN_LAPS = 25
+PRIOR_WINDOW = 24  # races a season prior remembers
 
 
 def _design(laps, drivers):
@@ -40,8 +41,9 @@ def _design(laps, drivers):
     for d in drivers:
         cols.append((laps["Driver"] == d).to_numpy(float)); names.append(("driver", d)); groups.append("driver")
     age = laps["TyreLife"].fillna(1).to_numpy(float)
+    compound = laps["Compound"].replace("UNKNOWN", "MEDIUM")  # feed outages: assume the middle tyre
     for c in COMPOUNDS:
-        on = (laps["Compound"] == c).to_numpy(float)
+        on = (compound == c).to_numpy(float)
         if c != "SOFT":
             cols.append(on); names.append(("offset", c)); groups.append("offset")
         cols.append(on * age); names.append(("deg", c)); groups.append("deg")
@@ -96,6 +98,7 @@ def fit(laps, drivers, prior):
 
 
 def predict(p, driver, compound, age, lap, wet_share=0.0):
+    compound = "MEDIUM" if compound == "UNKNOWN" else compound
     slick = compound not in ("INTERMEDIATE", "WET")
     return (
         p["base"]
@@ -108,26 +111,25 @@ def predict(p, driver, compound, age, lap, wet_share=0.0):
     )
 
 
-def pit_loss(frame, p, upto, prior_loss):
+def green_stops(frame):
+    """In-lap and out-lap pairs run entirely under green, one row per stop."""
+    g = frame.sort_values(["Driver", "LapNumber"])
+    nxt = g.groupby("Driver")[["LapNumber", "LapTimeS", "Compound", "FieldWetShare", "RaceState"]].shift(-1).add_suffix("Out")
+    s = pd.concat([g, nxt], axis=1)
+    s = s[s["PitIn"] & (s["RaceState"] == "GREEN") & (s["RaceStateOut"] == "GREEN")]
+    return s.dropna(subset=["LapTimeS", "LapTimeSOut"])
+
+
+def pit_loss(stops, p, upto, prior_loss):
     """Green-flag pit loss: in-lap plus out-lap against two predicted clean laps."""
     losses = []
-    g = frame[frame["LapNumber"] <= upto].sort_values(["Driver", "LapNumber"])
-    for driver, d in g.groupby("Driver"):
-        d = d.reset_index(drop=True)
-        for i in d.index[d["PitIn"]]:
-            if i + 1 >= len(d):
-                continue
-            a, b = d.loc[i], d.loc[i + 1]
-            if a["RaceState"] != "GREEN" or b["RaceState"] != "GREEN":
-                continue
-            if pd.isna(a["LapTimeS"]) or pd.isna(b["LapTimeS"]):
-                continue
-            expect = predict(p, driver, a["Compound"], a["TyreLife"] or 1, a["LapNumber"], a["FieldWetShare"] or 0) + predict(
-                p, driver, b["Compound"], 1, b["LapNumber"], b["FieldWetShare"] or 0
-            )
-            loss = a["LapTimeS"] + b["LapTimeS"] - expect
-            if 8 < loss < 60:
-                losses.append(loss)
+    for s in stops[stops["LapNumberOut"] <= upto].itertuples():
+        expect = predict(p, s.Driver, s.Compound, s.TyreLife or 1, s.LapNumber, s.FieldWetShare or 0) + predict(
+            p, s.Driver, s.CompoundOut, 1, s.LapNumberOut, s.FieldWetShareOut or 0
+        )
+        loss = s.LapTimeS + s.LapTimeSOut - expect
+        if 8 < loss < 60:
+            losses.append(loss)
     k = 3.0
     return float((sum(losses) + k * prior_loss) / (len(losses) + k)), len(losses)
 
@@ -135,13 +137,14 @@ def pit_loss(frame, p, upto, prior_loss):
 def checkpoints(frame, prior):
     """Params at every lap, each fitted only on laps up to and including that lap."""
     drivers = sorted(frame["Driver"].unique())
-    total = int(frame["TotalLaps"].iloc[0])
+    clean = frame[frame["Clean"]]
+    stops = green_stops(frame)
     out = {}
-    for lap in range(1, total + 1):
-        p = fit(frame[frame["LapNumber"] <= lap], drivers, prior)
+    for lap in range(1, int(frame["LapNumber"].max()) + 1):
+        p = fit(clean[clean["LapNumber"] <= lap], drivers, prior)
         if p is None:
             continue
-        p["pitLoss"], p["pitSamples"] = pit_loss(frame, p, lap, prior["pitLoss"])
+        p["pitLoss"], p["pitSamples"] = pit_loss(stops, p, lap, prior["pitLoss"])
         out[lap] = p
     return out
 
@@ -151,6 +154,7 @@ def update_prior(prior, final_params_list):
     if not final_params_list:
         return prior
     new = {"offset": {}, "deg": {}, "quad": {}}
+    final_params_list = final_params_list[-PRIOR_WINDOW:]
     w = len(final_params_list)
     blend = lambda g, v: (sum(v) + 2 * g) / (w + 2)
     for group in ("offset", "deg", "quad"):

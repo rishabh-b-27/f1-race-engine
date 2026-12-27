@@ -1,17 +1,11 @@
 """
-Build F1 Race Engine v2 for a season and export the website data.
+Score the walk-forward forecasts and export the website data for 2025.
 
-    python -m src.v2.build --year 2025
-
-Steps per race, in calendar order: load the session, build the lap table,
-refit the pace model at every lap (using only laps so far, pulled toward
-priors learned from earlier races), learn safety-car hazards from earlier
-races, and assemble forecast features. Then the position forecast is
-validated chronologically, compared with v1 and a persistence baseline,
-and every race is exported as JSON for the site.
+    python -m src.v2.prepare   # lap tables, pace models, ratings
+    python -m src.v2.walk      # race-by-race training and forecasting
+    python -m src.v2.build     # this file: ensemble, scores, docs/data/*.json
 """
 
-import argparse
 import json
 import pickle
 from pathlib import Path
@@ -19,12 +13,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from src.v2 import circuit, forecast, frame as framing, pace_model
-from src.v2.load import load_race, race_calendar
+from src.v2 import behaviour, circuit, combine, forecast, frame as framing
+from src.v2.prepare import CACHE
+from src.v2.walk import OUT as WALK
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "docs" / "data"
-WORK = ROOT / "data" / "processed"
+YEAR = 2025
 
 
 def r(x, n=3):
@@ -33,90 +28,7 @@ def r(x, n=3):
     return round(float(x), n)
 
 
-def elo_table():
-    path = ROOT / "data" / "raw" / "driver_ratings.csv"
-    t = pd.read_csv(path)
-    return dict(zip(t["Driver"], t["OverallElo"]))
-
-
-def process_season(year, limit=None):
-    cal = race_calendar(year)[: limit or None]
-    elo = elo_table()
-    prior = pace_model.GENERIC_PRIOR
-    finals, history, races = [], [], []
-    for event in cal:
-        print(f"Round {event['round']}: {event['name']}", flush=True)
-        try:
-            session = load_race(year, event["round"])
-            laps_frame, weather = framing.build_frame(session)
-        except Exception as ex:  # a race with no published timing is skipped, and reported
-            print(f"  skipped: {ex}")
-            continue
-        drivers = framing.driver_table(session)
-        hazard = circuit.season_hazard(history)
-        params = pace_model.checkpoints(laps_frame, prior)
-        feat = forecast.features(laps_frame, drivers, params, elo)
-        data = forecast.with_target(feat, drivers)
-        data = data[data["PositionTarget10"].notna()].copy()
-        races.append(
-            {
-                "event": event,
-                "frame": laps_frame,
-                "weather": weather,
-                "drivers": drivers,
-                "params": params,
-                "prior": prior,
-                "hazard": hazard,
-                "passDelta": circuit.pass_delta(event["location"]),
-                "features": feat,
-                "data": data,
-                "session": session,
-            }
-        )
-        history.append(circuit.deployments(laps_frame))
-        if params:
-            finals.append(params[max(params)])
-            prior = pace_model.update_prior(pace_model.GENERIC_PRIOR, finals)
-    return races
-
-
-def v1_validation(races):
-    """v1's own pipeline and calibrated random forest, validated the same chronological way."""
-    from sklearn.metrics import accuracy_score, log_loss
-
-    from src.data.model_dataset import build_model_dataset
-    from src.models.calibrated import create_calibrated_model
-
-    sets = []
-    for race in races:
-        try:
-            X, y = build_model_dataset(race["session"])
-            sets.append((race["event"]["name"], X, y))
-        except Exception as ex:
-            print(f"  v1 features failed for {race['event']['name']}: {ex}")
-    rows = []
-    for k in range(2, len(sets)):
-        Xtr = pd.concat([s[1] for s in sets[:k]], ignore_index=True).fillna(0)
-        ytr = pd.concat([s[2] for s in sets[:k]], ignore_index=True)
-        name, Xte, yte = sets[k]
-        Xte = Xte.reindex(columns=Xtr.columns, fill_value=0).fillna(0)
-        m = create_calibrated_model().fit(Xtr, ytr)
-        p = np.full((len(Xte), 10), 1e-6)
-        raw = m.predict_proba(Xte)
-        for j, c in enumerate(m.classes_):
-            p[:, int(c) - 1] = raw[:, j]
-        p /= p.sum(1, keepdims=True)
-        rows.append(
-            {
-                "race": name,
-                "logLoss": float(log_loss(yte, p, labels=forecast.CLASSES)),
-                "accuracy": float(accuracy_score(yte, np.array(forecast.CLASSES)[p.argmax(1)])),
-            }
-        )
-    return rows
-
-
-def export_race(race, probs):
+def export_race(race, pub):
     ev, f, d = race["event"], race["frame"], race["drivers"]
     total = int(f["TotalLaps"].iloc[0])
     by_lap = {}
@@ -137,10 +49,15 @@ def export_race(race, probs):
             ]
             for row in g.sort_values("Position").itertuples()
         ]
-    fc = {}
+    fc, outlook = {}, {}
     data = race["data"].reset_index(drop=True)
-    for i, row in data.iterrows():
-        fc.setdefault(int(row["LapNumber"]), {})[row["Driver"]] = [r(x, 3) for x in probs[i]]
+    known = data["LapNumber"] + forecast.HORIZON <= data["FinalLap"]
+    for i, row in enumerate(data[["LapNumber", "Driver"]].itertuples(index=False)):
+        lap, code = int(row.LapNumber), row.Driver
+        if known.iat[i]:
+            fc.setdefault(lap, {})[code] = [r(x, 3) for x in pub["p10"][i]] + [int(sum(1 << k for k in range(10) if pub["sets"][i, k]))]
+        q = pub["finish"][i]
+        outlook.setdefault(lap, {})[code] = [r(q[0], 3), r(q[:3].sum(), 3), r(q[:10].sum(), 3), r(q[20], 3), r(pub["pit"][i], 3)]
     params = {}
     for lap, p in race["params"].items():
         params[int(lap)] = {
@@ -190,53 +107,193 @@ def export_race(race, probs):
         "stops": stops.to_dict("records"),
         "stints": st.to_dict("records"),
         "forecast": fc,
+        "outlook": outlook,
+        "circuit": ev.get("circuit"),
+        **circuit.SPECIAL_RULES.get((ev.get("year"), ev.get("circuit")), {}),
         "params": params,
         "hazard": {k: r(v, 4) for k, v in race["hazard"].items()},
-        "passDelta": race["passDelta"],
+        "passDelta": circuit.pass_delta(ev["location"]),
     }
 
 
+def clean(x):
+    """NaN is not valid JSON and browsers reject it, so missing values become null."""
+    if isinstance(x, dict):
+        return {k: clean(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [clean(v) for v in x]
+    if isinstance(x, (float, np.floating)):
+        return float(x) if np.isfinite(x) else None
+    return x.item() if isinstance(x, np.generic) else x
+
+
+def labels(d, col):
+    """Zero-based class per row, -1 where there is no label."""
+    return d[col].fillna(0).astype(int).to_numpy() - 1
+
+
+def finish_baseline(train):
+    """Finish frequencies by current position and race quarter, from past races."""
+    t = train[train["FinishTarget"].notna() & train["Position"].notna()]
+    table = np.full((4, 20, 21), 0.25)
+    q = np.minimum((t["RaceProgress"] * 4).astype(int), 3)
+    np.add.at(table, (q, t["Position"].astype(int).clip(1, 20) - 1, labels(t, "FinishTarget")), 1)
+    table /= table.sum(-1, keepdims=True)
+    return lambda d: table[np.minimum((d["RaceProgress"] * 4).astype(int), 3), d["Position"].fillna(20).astype(int).clip(1, 20) - 1]
+
+
+def publish(races, walk):
+    """Fit the pooling weights on 2024, then produce 2025's published forecasts."""
+    pairs = [(q, w) for q, w in zip(races[-len(walk):], walk)]
+    old = [(q["data"], w) for q, w in pairs if w["year"] == YEAR - 1]
+    new = [(q["data"], w) for q, w in pairs if w["year"] == YEAR]
+
+    def prep(rows, keys, col):
+        out = []
+        for d, w in rows:
+            y = labels(d, col); k = y >= 0
+            out.append(([w[n][k] for n in keys], y[k]))
+        return out
+
+    w10 = combine.fit_pool(prep(old, ("net10", "gbm10"), "PositionTarget10"))
+    wfin = combine.fit_pool(prep(old, ("netfin", "gbmfin"), "FinishTarget"))
+    p10 = lambda w: combine.pool([w["net10"], w["gbm10"]], w10)
+    cal = [(p10(w)[labels(d, "PositionTarget10") >= 0], labels(d, "PositionTarget10")[labels(d, "PositionTarget10") >= 0]) for d, w in old]
+    sets = combine.conformal(cal, [(p10(w), labels(d, "PositionTarget10")) for d, w in new])
+    out = []
+    for (d, w), s in zip(new, sets):
+        raw = combine.pool([w["netfin"], w["gbmfin"]], wfin)
+        out.append({"p10": p10(w), "sets": s, "finishRaw": raw,
+                    "finish": combine.sinkhorn(raw, d["LapNumber"].to_numpy()), "pit": w["netpit"]})
+    return out, {"pos10": w10.round(3).tolist(), "finish": wfin.round(3).tolist()}
+
+
+NAMES = [("ensemble", "Ensemble (published)", "RaceNet and boosting pooled, weights fitted on 2024"),
+         ("net10", "RaceNet, online", "GRU + cross-car attention, keeps learning after each race"),
+         ("frozen10", "RaceNet, frozen", "Same network, never updated after 2023"),
+         ("gbm10", "Gradient boosting", "LightGBM on 2022 onward"),
+         ("gbm2025only", "Gradient boosting, 2025 only", "Same features, only v1's training races"),
+         ("v1", "v1 random forest", "Calibrated forest, earlier 2025 races only"),
+         ("persist10", "Nobody moves", "How often each position holds for 10 laps")]
+
+
+def leaderboard(races, walk, pub):
+    """Every model on exactly the same rows: rounds 3 onward, where v1 can also forecast."""
+    this = [q for q in races if q["event"]["year"] == YEAR]
+    recs = [w for w in walk if w["year"] == YEAR]
+    per = []
+    for i, (q, w, b) in enumerate(zip(this, recs, pub)):
+        if w["v1"] is None:
+            continue
+        d = q["data"].reset_index(drop=True)
+        d["row"] = d.index
+        m = d[d["PositionTarget10"].notna()].merge(w["v1"], on=["Driver", "LapNumber"], how="inner")
+        ix, y = m["row"].to_numpy(), labels(m, "PositionTarget10")
+        forecasts = {k: w[k][ix] for k in ("net10", "frozen10", "gbm10", "gbm2025only", "persist10")}
+        forecasts["ensemble"] = b["p10"][ix]
+        forecasts["v1"] = m[list(range(10))].to_numpy(float)
+        cover = b["sets"][ix, y]
+        row = {"race": q["event"]["name"], "samples": len(y), "coverage": float(cover.mean()), "setSize": float(b["sets"][ix].sum(1).mean())}
+        for k, p in forecasts.items():
+            row[k] = {"logLoss": float(combine.nll(p, y).mean()), "accuracy": float((p.argmax(1) == y).mean()),
+                      "within1": float((np.abs(p.argmax(1) - y) <= 1).mean())}
+        moved = y != np.minimum(m["Position"].fillna(20).to_numpy(int), 9) - 1
+        row["moved"] = {k: [float(combine.nll(p, y)[moved].sum()), int(moved.sum())] for k, p in forecasts.items()}
+        per.append(row)
+    rng, board = np.random.default_rng(0), []
+    draws = rng.integers(0, len(per), (4000, len(per)))
+    ens = np.array([x["ensemble"]["logLoss"] for x in per])
+    for key, name, note in NAMES:
+        l = np.array([x[key]["logLoss"] for x in per])
+        gap = (l - ens)[draws].mean(1)
+        board.append({"key": key, "name": name, "note": note, "logLoss": float(l.mean()),
+                      "accuracy": float(np.mean([x[key]["accuracy"] for x in per])),
+                      "within1": float(np.mean([x[key]["within1"] for x in per])),
+                      "movedLogLoss": float(sum(x["moved"][key][0] for x in per) / sum(x["moved"][key][1] for x in per)),
+                      "gap": [float(np.quantile(gap, 0.025)), float(np.quantile(gap, 0.975))],
+                      "racesWon": int((ens < l).sum())})
+    return board, per
+
+
+def reliability(pairs, bins=10):
+    p = np.concatenate([a.ravel() for a, _ in pairs])
+    hit = np.concatenate([(np.arange(a.shape[1]) == y[:, None]).ravel() for a, y in pairs])
+    k = np.minimum((p * bins).astype(int), bins - 1)
+    return [{"p": float(p[k == i].mean()), "rate": float(hit[k == i].mean()), "n": int((k == i).sum())} for i in range(bins) if (k == i).any()]
+
+
+def finish_scores(races, pub):
+    this = [q for q in races if q["event"]["year"] == YEAR]
+    out = {"model": [], "baseline": [], "unconstrained": [], "quarter": [], "leaderQuarter": []}
+    for i, (q, b) in enumerate(zip(this, pub)):
+        past = pd.concat([x["data"] for x in races if (x["event"]["year"], x["event"]["round"]) < (YEAR, q["event"]["round"])], ignore_index=True)
+        d = q["data"].reset_index(drop=True)
+        y = labels(d, "FinishTarget"); k = y >= 0
+        out["model"].append(combine.nll(b["finish"][k], y[k]).mean())
+        out["unconstrained"].append(combine.nll(b["finishRaw"][k], y[k]).mean())
+        out["baseline"].append(combine.nll(finish_baseline(past)(d)[k], y[k]).mean())
+        fav, lead = [], []
+        for frac in (0.1, 0.25, 0.5, 0.75):
+            g = d[d["LapNumber"] == max(1, round(frac * d["FinalLap"].iat[0]))]
+            fav.append(bool(y[g.index[b["finish"][g.index, 0].argmax()]] == 0))
+            lead.append(bool(y[g["Position"].idxmin()] == 0))
+        out["quarter"].append(fav); out["leaderQuarter"].append(lead)
+    return {"logLoss": float(np.mean(out["model"])), "baseline": float(np.mean(out["baseline"])),
+            "unconstrained": float(np.mean(out["unconstrained"])), "at": [0.1, 0.25, 0.5, 0.75],
+            "favouriteWins": np.mean(out["quarter"], 0).tolist(), "leaderWins": np.mean(out["leaderQuarter"], 0).tolist()}
+
+
+def rating_history(races):
+    """Skill and car belief before each 2025 race."""
+    rows = []
+    for q in races:
+        if q["event"]["year"] == YEAR:
+            team = dict(zip(q["drivers"]["Driver"], q["drivers"]["Team"]))
+            rows.append({"race": q["event"]["name"], "round": q["event"]["round"],
+                         "drivers": {d: [r(v["skill"]), r(v["skillSd"]), r(v["car"]), team[d]] for d, v in q["rating"].items()}})
+    return rows
+
+
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--year", type=int, default=2025)
-    ap.add_argument("--limit", type=int, default=None)
-    ap.add_argument("--skip-v1", action="store_true")
-    args = ap.parse_args()
+    cache = pickle.load(CACHE.open("rb"))
+    races, walk = cache["races"], pickle.load(WALK.open("rb"))
+    this = [q for q in races if q["event"]["year"] == YEAR]
+    pub, weights = publish(races, walk)
+    board, per = leaderboard(races, walk, pub)
+    pairs = []
+    for q, b in zip(this, pub):
+        y = labels(q["data"], "PositionTarget10")
+        pairs.append((b["p10"][y >= 0], y[y >= 0]))
+    beh = behaviour.fit_all([q for q in races if q["event"]["year"] < YEAR], this)
 
-    races = process_season(args.year, args.limit)
-    datasets = [(x["event"]["name"], x["data"]) for x in races]
-
-    print("Validating v2 forecast chronologically", flush=True)
-    validation = forecast.evaluate(datasets)
-    print("Leave-one-race-out forecasts for display", flush=True)
-    probs = forecast.leave_one_out(datasets)
-    print("Feature importance", flush=True)
-    imp = forecast.importance(datasets)
-    v1 = [] if args.skip_v1 else v1_validation(races)
-
-    OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "races").mkdir(exist_ok=True)
-    season = {"year": args.year, "races": [], "validation": validation, "v1": v1, "importance": imp}
-    for race in races:
-        name = race["event"]["name"]
-        payload = export_race(race, probs[name])
-        slug = f"{race['event']['round']:02d}"
-        (OUT / "races" / f"{slug}.json").write_text(json.dumps(payload, separators=(",", ":")))
+    (OUT / "races").mkdir(parents=True, exist_ok=True)
+    season = {"year": YEAR, "races": [], "board": board, "perRace": per, "weights": weights,
+              "coverage": float(np.average([x["coverage"] for x in per], weights=[x["samples"] for x in per])),
+              "setSize": float(np.average([x["setSize"] for x in per], weights=[x["samples"] for x in per])),
+              "reliability": reliability(pairs), "finish": finish_scores(races, pub), "ratings": rating_history(races),
+              "behaviour": beh["scores"], "passCircuits": {q["event"]["name"]: beh["pass"]["circuits"].get(q["event"]["circuit"], 0) for q in this},
+              "trainLaps": int(sum(len(q["frame"]) for q in races if q["event"]["year"] < YEAR)),
+              "driverLaps": int(sum(len(q["frame"]) for q in this))}
+    ablation = CACHE.with_name("ablation.json")
+    if ablation.exists():
+        season["ablation"] = json.loads(ablation.read_text())
+    for q, b in zip(this, pub):
+        payload = export_race(q, b)
+        slug = f"{q['event']['round']:02d}"
+        (OUT / "races" / f"{slug}.json").write_text(json.dumps(clean(payload), separators=(",", ":"), allow_nan=False))
         winner = next((x for x in payload["drivers"] if x["finish"] == 1), None)
-        wet = any(w["rain"] for w in payload["weather"])
-        season["races"].append(
-            {
-                "round": payload["round"], "slug": slug, "name": name, "country": payload["country"],
-                "location": payload["location"], "date": payload["date"], "laps": payload["totalLaps"],
-                "winner": winner and {"code": winner["code"], "name": winner["name"], "team": winner["team"], "color": winner["color"]},
-                "wet": wet,
-                "sc": sum(1 for v in payload["state"].values() if v == "SC"),
-                "vsc": sum(1 for v in payload["state"].values() if v == "VSC"),
-            }
-        )
-    (OUT / "season.json").write_text(json.dumps(season, separators=(",", ":")))
-    WORK.mkdir(parents=True, exist_ok=True)
-    print(f"Exported {len(races)} races to {OUT}")
+        season["races"].append({
+            "round": payload["round"], "slug": slug, "name": payload["name"], "country": payload["country"],
+            "location": payload["location"], "date": payload["date"], "laps": payload["totalLaps"],
+            "winner": winner and {k: winner[k] for k in ("code", "name", "team", "color")},
+            "wet": max(payload["wetShare"].values()) > 0.3,
+            "sc": sum(v == "SC" for v in payload["state"].values()), "vsc": sum(v == "VSC" for v in payload["state"].values())})
+    (OUT / "season.json").write_text(json.dumps(clean(season), separators=(",", ":"), allow_nan=False))
+    (OUT / "behaviour.json").write_text(json.dumps(clean(beh), separators=(",", ":"), allow_nan=False))
+    for x in board:
+        print(f"{x['name']:32s} log loss {x['logLoss']:.4f}  exact {x['accuracy']:.3f}  within1 {x['within1']:.3f}  movers {x['movedLogLoss']:.3f}  gap CI {x['gap'][0]:.3f}..{x['gap'][1]:.3f}  ensemble better in {x['racesWon']}/{len(per)}")
+    print("coverage", round(season["coverage"], 3), "set size", round(season["setSize"], 2), "weights", weights)
+    print("finish", season["finish"])
 
 
 if __name__ == "__main__":

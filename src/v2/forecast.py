@@ -1,59 +1,95 @@
 """
-Position forecast v2: probability of each driver's position 10 laps ahead
-(P1 to P8 individually, P9 or lower, or DNF), as in v1, with weather,
-live pace and tyre-state features added.
+Forecast targets, features and the gradient-boosted forecaster.
+
+Targets, per driver-lap:
+  PositionTarget10  class 10 laps ahead, as in v1: P1..P8, 9 = P9+, 10 = DNF
+  FinishTarget      final result: 1..20 = finishing place, 21 = did not finish
+  PitSoon           the driver stops within the next three laps
 """
 
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.metrics import accuracy_score, log_loss
 
 from src.features.target import add_position_target
 
-CLASSES = list(range(1, 11))
 HORIZON = 10
+CLASSES = list(range(1, 11))
+FINISH_CLASSES = 21
 STATES = ("GREEN", "YELLOW", "SC", "VSC", "RED")
 COMPOUND_COLS = ("SOFT", "MEDIUM", "HARD", "INTERMEDIATE", "WET")
+STREET = {"Monaco", "Marina Bay", "Singapore", "Baku", "Jeddah", "Las Vegas", "Miami", "Melbourne"}
 
 FEATURES = [
-    "Position", "GapToLeader", "GapToAhead", "GapToBehind", "LapsRemaining", "RaceProgress",
-    "TyreLife", "StopsDone", "RuleSatisfied", "Grid", "DriverPace", "TeammatePaceGap",
-    "ProjectedDegLoss10", "AirTemp", "TrackTemp", "Humidity", "WindSpeed", "Rainfall",
-    "RainShare5", "TrackTempTrend5", "FieldWetShare", "OnWetTyre", "Elo",
-    *[f"Tyre_{c}" for c in COMPOUND_COLS], *[f"State_{s}" for s in STATES],
+    # race situation
+    "Position", "GapToLeader", "GapToAhead", "GapToBehind", "LapsRemaining", "RaceProgress", "Grid",
+    "PositionChange5", "CarsRunning", "Street",
+    # tyres
+    "TyreLife", "StopsDone", "RuleSatisfied", "ProjectedDegLoss10", "FreshDelta", "PitIn", "PitOut",
+    "AgeVsAhead", "AgeVsBehind", *[f"Tyre_{c}" for c in COMPOUND_COLS],
+    # pace, live and learned
+    "DriverPace", "TeammatePaceGap", "RecentPace", "PaceVsAhead", "PaceVsBehind",
+    "QualiGap", "CarRating", "SkillRating", "RatingSd",
+    # weather and race state
+    "AirTemp", "TrackTemp", "Humidity", "WindSpeed", "Rainfall", "RainShare5", "TrackTempTrend5",
+    "FieldWetShare", "OnWetTyre", *[f"State_{s}" for s in STATES], "LapsSinceSC",
 ]
 
 
-def features(frame, drivers, params, elo):
-    """Model inputs per driver-lap. Pace terms come from the fit at that same lap."""
-    f = frame.copy()
-    grid = dict(zip(drivers["Driver"], drivers["Grid"]))
-    f["Grid"] = f["Driver"].map(grid)
+def features(frame, drivers, params, rating, quali, event):
+    """Model inputs per driver-lap. Every value is known when that lap ends."""
+    f = frame.sort_values(["LapNumber", "Position"]).reset_index(drop=True)
+    f["Grid"] = f["Driver"].map(dict(zip(drivers["Driver"], drivers["Grid"]))).fillna(20)
     f["RaceProgress"] = f["LapNumber"] / f["TotalLaps"]
-    pace, mate, proj = [], [], []
+    f["CarsRunning"] = f.groupby("LapNumber")["Driver"].transform("size")
+    f["Street"] = float(event["location"] in STREET)
+    f["PositionChange5"] = f["Position"] - f.groupby("Driver")["Position"].shift(5)
+
+    # Terms from the pace model as it stood at that same lap.
     teams = dict(zip(drivers["Driver"], drivers["Team"]))
-    for _, r in f.iterrows():
-        p = params.get(int(r["LapNumber"]))
+    mate = {d: next((e for e, t in teams.items() if t == teams[d] and e != d), None) for d in teams}
+    pace, proj, fresh, mates = [], [], [], []
+    for lap, d, c, age in zip(f["LapNumber"], f["Driver"], f["Compound"], f["TyreLife"].fillna(1)):
+        p = params.get(int(lap))
         if p is None:
-            pace.append(np.nan); mate.append(np.nan); proj.append(np.nan)
+            pace.append(np.nan); proj.append(np.nan); fresh.append(np.nan); mates.append(np.nan)
             continue
-        dp = p["driver"].get(r["Driver"], 0.0)
+        dp = p["driver"].get(d, 0.0)
+        c = "MEDIUM" if c == "UNKNOWN" else c
+        k, q = p["deg"][c], p["quad"][c]
         pace.append(dp)
-        mates = [p["driver"].get(d, 0.0) for d, t in teams.items() if t == teams.get(r["Driver"]) and d != r["Driver"]]
-        mate.append(dp - mates[0] if mates else 0.0)
-        age = r["TyreLife"] if pd.notna(r["TyreLife"]) else 1
-        c = r["Compound"]
-        k, q = p["deg"].get(c, 0.0), p["quad"].get(c, 0.0)
-        proj.append(sum(k * (age + i) + q * (age + i) ** 2 for i in range(1, HORIZON + 1)) - HORIZON * (k * age + q * age ** 2))
-    f["DriverPace"], f["TeammatePaceGap"], f["ProjectedDegLoss10"] = pace, mate, proj
-    f["Elo"] = f["Driver"].map(elo).fillna(np.nanmedian(list(elo.values())) if elo else 1700)
+        mates.append(dp - p["driver"].get(mate.get(d), dp))
+        proj.append(sum(k * i + q * ((age + i) ** 2 - age ** 2) for i in range(1, HORIZON + 1)))
+        fresh.append(k * age + q * age ** 2)
+    f["DriverPace"], f["TeammatePaceGap"], f["ProjectedDegLoss10"], f["FreshDelta"] = pace, mates, proj, fresh
+
+    # Last five clean laps against the field's median on the same laps.
+    med = f[f["Clean"]].groupby("LapNumber")["LapTimeS"].median()
+    delta = (f["LapTimeS"] - f["LapNumber"].map(med)).where(f["Clean"])
+    f["RecentPace"] = delta.groupby(f["Driver"]).transform(lambda s: s.rolling(5, min_periods=1).mean())
+
+    # Against the cars directly ahead and behind.
+    lap = f.groupby("LapNumber")
+    f["AgeVsAhead"] = f["TyreLife"] - lap["TyreLife"].shift(1)
+    f["AgeVsBehind"] = f["TyreLife"] - lap["TyreLife"].shift(-1)
+    f["PaceVsAhead"] = f["DriverPace"] - lap["DriverPace"].shift(1)
+    f["PaceVsBehind"] = f["DriverPace"] - lap["DriverPace"].shift(-1)
+
+    f["QualiGap"] = f["Driver"].map(quali).clip(upper=6)
+    for col, key in (("CarRating", "car"), ("SkillRating", "skill"), ("RatingSd", "sd")):
+        f[col] = f["Driver"].map({d: r[key] for d, r in rating.items()})
+
     for c in COMPOUND_COLS:
-        f[f"Tyre_{c}"] = (f["Compound"] == c).astype(int)
+        f[f"Tyre_{c}"] = f["Compound"] == c
     for s in STATES:
-        f[f"State_{s}"] = (f["RaceState"] == s).astype(int)
-    for c in ("Rainfall", "RuleSatisfied", "OnWetTyre"):
-        f[c] = f[c].astype(float)
+        f[f"State_{s}"] = f["RaceState"] == s
+    state = f.groupby("LapNumber")["RaceState"].first().sort_index()
+    since, n = {}, 30
+    for l, s in state.items():
+        n = 0 if s in ("SC", "VSC", "RED") else min(n + 1, 30)
+        since[l] = n
+    f["LapsSinceSC"] = f["LapNumber"].map(since)
+    f[FEATURES] = f[FEATURES].astype(float)
     return f
 
 
@@ -66,87 +102,46 @@ class _Session:
 
 def with_target(feat, drivers):
     out = add_position_target(feat, _Session(drivers), horizon=HORIZON, top_n=8)
-    return out
+    # Only laps whose +10 lap exists: otherwise late laps would be labelled for retirements alone.
+    final = out["FinalLap"] if "FinalLap" in out else out["TotalLaps"]
+    out.loc[out["LapNumber"] + HORIZON > final, "PositionTarget10"] = np.nan
+
+    last = out.sort_values("LapNumber").groupby("Driver")["Position"].last()
+    result = {}
+    for d in drivers.itertuples():
+        if d.Status == "Retired":
+            result[d.Driver] = FINISH_CLASSES
+        else:  # disqualified cars keep the place they held on track
+            result[d.Driver] = d.Finish if pd.notna(d.Finish) else last.get(d.Driver, np.nan)
+    out["FinishTarget"] = out["Driver"].map(result)
+
+    out = out.sort_values(["Driver", "LapNumber"])
+    stop = out.groupby("Driver")["PitIn"]
+    out["PitSoon"] = np.max([stop.shift(-i).fillna(0).to_numpy(float) for i in (1, 2, 3)], axis=0)
+    return out.sort_values(["LapNumber", "Position"]).reset_index(drop=True)
 
 
-def model():
-    return HistGradientBoostingClassifier(
-        max_iter=300, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=40,
-        l2_regularization=1.0, random_state=42,
-    )
+# ---------------------------------------------------------------- gradient boosting
+
+GBM = dict(objective="multiclass", learning_rate=0.04, num_leaves=15, min_child_samples=150,
+           subsample=0.7, subsample_freq=1, colsample_bytree=0.5, reg_lambda=10.0, verbosity=-1, seed=7, num_threads=2)
+ROUNDS = 220
 
 
-def _proba(m, X):
-    p = np.full((len(X), len(CLASSES)), 1e-6)
-    raw = m.predict_proba(X)
-    for j, c in enumerate(m.classes_):
-        p[:, CLASSES.index(int(c))] = raw[:, j]
-    return p / p.sum(axis=1, keepdims=True)
+def fit_gbm(train, target="PositionTarget10", classes=len(CLASSES), rounds=ROUNDS):
+    t = train[train[target].notna()]
+    data = lgb.Dataset(t[FEATURES], t[target].astype(int) - 1)
+    return lgb.train({**GBM, "num_class": classes}, data, num_boost_round=rounds)
 
 
-def persistence(X):
-    """Baseline: the driver keeps the current position class, with fixed spread learnt from training."""
-    pos = X["Position"].fillna(20).clip(upper=9).astype(int).to_numpy()
-    return pos
-
-
-def fit_persistence(train):
-    """How often the class 10 laps later equals the current class, per current class."""
-    cur = persistence(train)
-    y = train["PositionTarget10"].astype(int).to_numpy()
-    table = np.full((10, 10), 1.0)
-    for a, b in zip(cur, y):
-        table[a - 1, b - 1] += 1
+def persistence_table(train):
+    """How often each class turns into each other class 10 laps later."""
+    t = train[train["PositionTarget10"].notna()]
+    cur, y = current_class(t), t["PositionTarget10"].astype(int).to_numpy()
+    table = np.ones((10, 10))
+    np.add.at(table, (cur - 1, y - 1), 1)
     return table / table.sum(axis=1, keepdims=True)
 
 
-def evaluate(datasets):
-    """Chronological validation: each race is predicted by a model trained only on earlier races."""
-    rows = []
-    for k in range(2, len(datasets)):
-        train = pd.concat([d for _, d in datasets[:k]], ignore_index=True)
-        name, test = datasets[k]
-        m = model().fit(train[FEATURES], train["PositionTarget10"].astype(int))
-        p = _proba(m, test[FEATURES])
-        y = test["PositionTarget10"].astype(int).to_numpy()
-        base = fit_persistence(train)[persistence(test) - 1]
-        rows.append(
-            {
-                "race": name,
-                "trainRaces": k,
-                "samples": int(len(test)),
-                "logLoss": float(log_loss(y, p, labels=CLASSES)),
-                "accuracy": float(accuracy_score(y, np.array(CLASSES)[p.argmax(1)])),
-                "baselineLogLoss": float(log_loss(y, base, labels=CLASSES)),
-                "baselineAccuracy": float(accuracy_score(y, np.array(CLASSES)[base.argmax(1)])),
-                "within1": float(np.mean(np.abs(np.array(CLASSES)[p.argmax(1)] - y) <= 1)),
-            }
-        )
-    return rows
-
-
-def leave_one_out(datasets):
-    """Forecasts for display: each race predicted by a model trained on every other race."""
-    out = {}
-    for k, (name, test) in enumerate(datasets):
-        train = pd.concat([d for j, (_, d) in enumerate(datasets) if j != k], ignore_index=True)
-        m = model().fit(train[FEATURES], train["PositionTarget10"].astype(int))
-        out[name] = _proba(m, test[FEATURES])
-    return out
-
-
-def predict_all(m, feat):
-    return _proba(m, feat[FEATURES])
-
-
-def importance(datasets, sample=4000, seed=0):
-    """Permutation importance of the full-season model on a held-out race sample."""
-    from sklearn.inspection import permutation_importance
-
-    train = pd.concat([d for _, d in datasets[:-3]], ignore_index=True)
-    test = pd.concat([d for _, d in datasets[-3:]], ignore_index=True)
-    test = test.sample(min(sample, len(test)), random_state=seed)
-    m = model().fit(train[FEATURES], train["PositionTarget10"].astype(int))
-    r = permutation_importance(m, test[FEATURES], test["PositionTarget10"].astype(int), scoring="neg_log_loss", n_repeats=3, random_state=seed)
-    pairs = sorted(zip(FEATURES, r.importances_mean), key=lambda x: -x[1])
-    return [{"feature": a, "importance": float(b)} for a, b in pairs]
+def current_class(X):
+    return X["Position"].fillna(20).clip(upper=9).astype(int).to_numpy()

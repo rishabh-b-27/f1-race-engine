@@ -66,3 +66,10 @@ def season_hazard(history):
 
 def pass_delta(location):
     return PASS_DELTA.get(location, DEFAULT_PASS_DELTA)
+
+
+# One-off sporting rules that change what a legal strategy is.
+SPECIAL_RULES = {
+    (2025, "monaco"): {"minStops": 2},    # two mandatory stops
+    (2025, "lusail"): {"maxStint": 25},   # 25-lap limit on every tyre set
+}

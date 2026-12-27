@@ -4,6 +4,39 @@
 
 export const DRY = ['SOFT', 'MEDIUM', 'HARD']
 export const WET = ['INTERMEDIATE', 'WET']
+
+// Behaviour learned from 2022-24 (src/v2/behaviour.py): when teams stop, what they
+// fit, and how likely a pass is at each circuit. Without it the simulator falls back
+// to fixed rules, which is also how the backtest measures what learning adds.
+let B = null
+export function setBehaviour(b) { B = b }
+const sigmoid = x => 1 / (1 + Math.exp(-x))
+
+export function pitChance(c, lap, total, sc, vsc, need, degLoss, wet) {
+  const w = B.pit, rel = Math.min(c.age / (B.typical[c.compound] ?? 22), 2.5)
+  const soft = c.compound === 'SOFT' ? 1 : 0, hard = c.compound === 'HARD' ? 1 : 0
+  const onWet = c.compound === 'INTERMEDIATE' || c.compound === 'WET' ? 1 : 0
+  const prog = lap / total, late = Math.min(1, Math.max(0, (prog - 0.6) / 0.4)), st = Math.min(c.stops, 3), r1 = Math.min(rel, 1)
+  return sigmoid(w.bias + w.rel * rel + w.rel2 * rel * rel + w.over * Math.max(rel - 1, 0) + w.soft * soft + w.hard * hard +
+    w.softRel * soft * rel + w.hardRel * hard * rel + w.sc * sc + w.vsc * vsc + w.scRel * sc * r1 + w.vscRel * vsc * r1 +
+    w.need * need + w.needLate * need * late + w.late * late + (total - lap <= 8 ? w.last8 : 0) + (lap <= 6 ? w.early : 0) +
+    w.stops * st + w.stopsRel * st * rel + w.degLoss * Math.min(4, Math.max(-1, degLoss)) +
+    w.wetMismatch * (1 - onWet) * wet + w.dryMismatch * onWet * (1 - wet))
+}
+
+export function tyreOdds(compound, need, left) {
+  const s = compound === 'SOFT' ? 1 : 0, h = compound === 'HARD' ? 1 : 0
+  const x = [1, s, h, need, left, left * left, need * s, need * h]
+  const e = DRY.map(c => c === compound && need ? 0 : Math.exp(B.choice[c].reduce((a, w, i) => a + w * x[i], 0)))
+  const t = e.reduce((a, b) => a + b, 0)
+  return e.map(v => v / t)
+}
+
+export function passChance(circuit, delta, gap) {
+  const w = B.pass.terms, d = Math.min(3, Math.max(-2, delta)), close = gap < 1 ? 1 : 0
+  return sigmoid(w.bias + w.delta * d + w.deltaPos * Math.max(d, 0) + w.gap * gap + w.close * close + w.closeDelta * close * d + (B.pass.circuits[circuit] ?? 0))
+}
+
 const LETTER = { S: 'SOFT', M: 'MEDIUM', H: 'HARD', I: 'INTERMEDIATE', W: 'WET' }
 // Longest sensible stint on each compound before the tyre is beyond use (assumption).
 export const LIFE = { SOFT: 28, MEDIUM: 40, HARD: 52, INTERMEDIATE: 40, WET: 40 }
@@ -59,7 +92,8 @@ export function stateAt(race, lap) {
   }
   cars.sort((a, b) => a.pos - b.pos)
   const wet = race.wetShare?.[lap] ?? 0
-  return { lap, total: race.totalLaps, cars, p, wet, hazard: race.hazard, passDelta: race.passDelta, state: race.state?.[lap] || 'GREEN' }
+  return { lap, total: race.totalLaps, cars, p, wet, hazard: race.hazard, passDelta: race.passDelta, circuit: race.circuit,
+    minStops: race.minStops || 0, maxStint: race.maxStint || 99, state: race.state?.[lap] || 'GREEN' }
 }
 
 const dryRace = s => s.cars.every(c => !WET.includes(c.compound)) && s.wet < 0.3
@@ -78,6 +112,7 @@ function planCost(s, car, stops) {
 }
 
 function legal(s, car, stops) {
+  if (car.stops + stops.length < s.minStops) return false
   const used = new Set([car.compound, ...stops.map(x => x.compound)])
   if (car.rule || !dryRace(s)) return true
   return DRY.filter(c => used.has(c)).length >= 2
@@ -87,10 +122,10 @@ function lifeOk(s, car, stops) {
   let comp = car.compound, start = s.lap - car.age
   const seq = [...stops].sort((a, b) => a.lap - b.lap)
   for (const st of seq) {
-    if (st.lap - start > LIFE[comp]) return false
+    if (st.lap - start > Math.min(LIFE[comp] ?? 40, s.maxStint)) return false
     comp = st.compound; start = st.lap
   }
-  return s.total - start <= LIFE[comp]
+  return s.total - start <= Math.min(LIFE[comp] ?? 40, s.maxStint)
 }
 
 function tyreChoices(s) {
@@ -116,10 +151,32 @@ export function rivalPlan(s, car) {
   return best || [{ lap: Math.min(s.lap + 1, s.total - 1), compound: car.compound === 'HARD' ? 'MEDIUM' : 'HARD' }]
 }
 
+const degLoss = (p, c) => (p.deg[c.compound] ?? 0) * c.age + (p.quad[c.compound] ?? 0) * c.age * c.age
+const needsStop = (s, c) => !c.rule || c.stops < s.minStops
+
+// The most likely plan for a rival: it stops once the chance it has already stopped passes one half.
+export function expectedPlan(s, car) {
+  if (!B || !dryRace(s)) return rivalPlan(s, car)
+  const c = { ...car }, plan = []
+  let cum = 0
+  for (let n = s.lap + 1; n < s.total; n++) {
+    const need = needsStop(s, c)
+    const h = pitChance(c, n, s.total, 0, 0, need ? 1 : 0, degLoss(s.p, c), s.wet)
+    cum += -Math.log(1 - h); c.age++
+    if (cum > Math.LN2 || c.age >= s.maxStint || (need && n === s.total - 1)) {
+      const o = tyreOdds(c.compound, c.rule ? 0 : 1, (s.total - n) / s.total)
+      c.compound = DRY[o.indexOf(Math.max(...o))]; c.rule = true; c.stops++; c.age = 0; cum = 0
+      plan.push({ lap: n, compound: c.compound })
+    }
+  }
+  return plan
+}
+
 // One Monte Carlo race from lap s.lap to the flag. plans: code -> [{lap, compound}].
 export function simulate(s, plans, rand, opts = {}) {
   const p = s.p, sigma = p.sigma
-  const cars = s.cars.map(c => ({ ...c, plan: plans[c.code] || [], done: 0, t: c.t + (c.inPit ? 0.6 * p.pitLoss : 0) }))
+  const learned = B && !opts.calm && !opts.fixed, dry = dryRace(s)
+  const cars = s.cars.map(c => ({ ...c, plan: plans[c.code] || [], auto: learned && dry && c.code !== opts.me, press: 0, done: 0, t: c.t + (c.inPit ? 0.6 * p.pitLoss : 0) }))
   let sc = 0, vsc = 0, wet = s.wet
   const events = []
   for (let n = s.lap + 1; n <= s.total; n++) {
@@ -130,18 +187,33 @@ export function simulate(s, plans, rand, opts = {}) {
     }
     if (!opts.calm) wet = Math.min(1, Math.max(0, wet + (opts.wetDrift || 0) + 0.02 * rand.normal()))
     const order = [...cars].sort((a, b) => a.t - b.t)
-    const pace = new Map()
+    const pace = new Map(), gaps = new Map()
+    for (let i = 1; i < order.length; i++) gaps.set(order[i].code, order[i].t - order[i - 1].t)
+    if (learned) for (const c of cars) {
+      c.u = rand()                                  // drawn for every car on every lap, so plans share their luck
+      const v = rand(), z = rand()
+      c.next = null
+      if (c.auto && n < s.total) {
+        const need = needsStop(s, c)
+        const h = pitChance(c, n, s.total, sc ? 1 : 0, vsc ? 1 : 0, need ? 1 : 0, degLoss(p, c), wet)
+        if (v < h || c.age + 1 >= s.maxStint || (need && n === s.total - 1)) {
+          const o = tyreOdds(c.compound, c.rule ? 0 : 1, (s.total - n) / s.total)
+          c.next = { lap: n, compound: z < o[0] ? DRY[0] : z < o[0] + o[1] ? DRY[1] : DRY[2] }
+        }
+      }
+    }
     for (const c of order) {
-      const stop = c.plan.find(x => x.lap === n)
-      let lt = lapTime(p, c.code, c.compound, c.age + 1, n, wet) + (opts.calm ? 0 : sigma * rand.normal())
+      const stop = c.auto ? c.next : c.plan.find(x => x.lap === n)
+      const clean = lapTime(p, c.code, c.compound, c.age + 1, n, wet)
+      let lt = clean + (opts.calm ? 0 : sigma * rand.normal())
       if (sc) lt += 0.4 * p.base
       else if (vsc) lt += 0.3 * p.base
-      pace.set(c.code, lt)
+      pace.set(c.code, B && !opts.fixed ? clean : lt)
       c.age++
       if (stop) {
         const factor = sc ? SC_PIT_FACTOR : vsc ? VSC_PIT_FACTOR : 1
         lt += p.pitLoss * factor + (opts.calm ? 0 : 0.8 * rand.normal())
-        c.compound = stop.compound; c.age = 0; c.stops++; c.done++
+        c.compound = stop.compound; c.age = 0; c.stops++; c.done++; c.rule = true
         c.pitted = n
       }
       c.t += lt
@@ -151,6 +223,18 @@ export function simulate(s, plans, rand, opts = {}) {
     for (let i = 1; i < order.length; i++) {
       const c = order[i], ahead = order[i - 1]
       if (c.pitted === n || ahead.pitted === n) continue
+      if (B && !opts.fixed) {
+        const gap = gaps.get(c.code), delta = pace.get(ahead.code) - pace.get(c.code)
+        if (sc || vsc) { c.t = Math.max(c.t, ahead.t + 0.3); continue }
+        if (gap < 2) {
+          const chance = passChance(s.circuit, delta, gap)
+          c.press += -Math.log(1 - Math.min(chance, 0.999))
+          const passes = opts.calm ? c.press > Math.LN2 : c.u < chance
+          if (passes) { if (c.t > ahead.t - 0.3) ahead.t = c.t + 0.3; c.press = 0 }   // the passed car loses the time, the passer gains none
+          else c.t = Math.max(c.t, ahead.t + 0.3 + DIRTY_AIR)
+        } else if (c.t < ahead.t + 0.3) c.t = ahead.t + 0.3 + DIRTY_AIR
+        continue
+      }
       if (c.t < ahead.t + 0.2) {
         const delta = pace.get(ahead.code) - pace.get(c.code)
         if (sc || vsc || delta < s.passDelta) c.t = Math.max(c.t, ahead.t + 0.3 + (sc ? 0 : DIRTY_AIR))
@@ -166,6 +250,17 @@ export function simulate(s, plans, rand, opts = {}) {
   const final = [...cars].sort((a, b) => a.t - b.t)
   final.forEach((c, i) => { c.finish = i + 1 })
   return { cars: final, events }
+}
+
+// Finish distribution for the whole field, every car driven by the learned behaviour.
+export function fieldOdds(race, lap, { runs = 300, seed = 11, fixed = false } = {}) {
+  const s = stateAt(race, lap)
+  if (!s.p) return null
+  const plans = {}
+  for (const c of s.cars) plans[c.code] = fixed ? rivalPlan(s, c) : expectedPlan(s, c)
+  const n = s.cars.length, out = Object.fromEntries(s.cars.map(c => [c.code, new Array(n).fill(0)]))
+  for (let i = 0; i < runs; i++) for (const c of simulate(s, plans, rng(seed * 100003 + i), { fixed }).cars) out[c.code][c.finish - 1] += 1 / runs
+  return out
 }
 
 function describe(stops) {
@@ -192,19 +287,29 @@ function candidates(s, car, extra = []) {
 
 // Search the driver's best plan from this lap. Common random numbers across plans,
 // so differences come from the strategy, not from luck in the draws.
-export function advise(race, lap, code, { runs = 300, shortlist = 8, seed = 7, actual = null } = {}) {
+export function advise(race, lap, code, { runs = 300, shortlist = 8, seed = 7, actual = null, fixed = false } = {}) {
   const s = stateAt(race, lap)
   if (!s.p) return { error: 'The pace model needs a few clean laps before it can advise.' }
   const me = s.cars.find(c => c.code === code)
   if (!me) return { error: 'This driver is not running at this lap.' }
   if (lap >= s.total - 1) return { error: 'The race is effectively over.' }
   const plans = {}
-  for (const c of s.cars) if (c.code !== code) plans[c.code] = rivalPlan(s, c)
+  for (const c of s.cars) if (c.code !== code) plans[c.code] = fixed ? rivalPlan(s, c) : expectedPlan(s, c)
   const extra = actual ? [actual] : []
-  const pool = candidates(s, me, extra)
+  let pool = candidates(s, me, extra)
+  if (!pool.length) {
+    // Late in a race with stops still owed (Monaco 2025), or tyres already past their life: allow short stints.
+    const short = []
+    for (let a = lap + 1; a < s.total; a++) for (const c1 of tyreChoices(s)) {
+      short.push([{ lap: a, compound: c1 }])
+      for (let b = a + 1; b < Math.min(s.total, a + 12); b++) for (const c2 of tyreChoices(s)) short.push([{ lap: a, compound: c1 }, { lap: b, compound: c2 }])
+    }
+    pool = short.filter(o => legal(s, me, o))
+  }
+  if (!pool.length) return { error: 'No legal strategy is left for this driver.' }
   // Stage 1: calm, deterministic race for every candidate.
   const scored = pool.map(stops => {
-    const r = simulate(s, { ...plans, [code]: stops }, rng(1), { calm: true })
+    const r = simulate(s, { ...plans, [code]: stops }, rng(1), { calm: true, fixed })
     const mine = r.cars.find(c => c.code === code)
     return { stops, calm: mine.finish, time: mine.t }
   }).sort((a, b) => a.time - b.time)
@@ -218,7 +323,7 @@ export function advise(race, lap, code, { runs = 300, shortlist = 8, seed = 7, a
   const scSeen = []
   for (let i = 0; i < runs; i++) {
     for (const k of results) {
-      const r = simulate(s, { ...plans, [code]: k.stops }, rng(seed * 100003 + i))
+      const r = simulate(s, { ...plans, [code]: k.stops }, rng(seed * 100003 + i), { me: code, fixed })
       const mine = r.cars.find(c => c.code === code)
       k.finishes.push(mine.finish); k.times.push(mine.t)
       if (k === results[0]) scSeen.push(r.events.some(e => e[0] === 'SC' && e[1] <= lap + 10))
@@ -237,7 +342,10 @@ export function advise(race, lap, code, { runs = 300, shortlist = 8, seed = 7, a
     k.label = describe(k.stops)
     k.isActual = actual && JSON.stringify(k.stops) === JSON.stringify(actual)
   }
-  results.sort((a, b) => a.expected - b.expected || a.meanTime - b.meanTime)
+  // Plans within a tenth of a place are a tie on position, so the faster one wins it.
+  const top = Math.min(...results.map(k => k.expected))
+  const tier = k => k.expected <= top + 0.1 ? 0 : 1
+  results.sort((a, b) => tier(a) - tier(b) || (tier(a) ? a.expected - b.expected : a.meanTime - b.meanTime))
   const best = results[0]
   return {
     lap, code, now, total: s.total, options: results, best,

@@ -1,8 +1,9 @@
-import { advise, actualPlan } from './strategist.js'
+import { advise, actualPlan, setBehaviour } from './strategist.js'
 
 let race = null
 self.onmessage = e => {
   const { type } = e.data
+  if (type === 'behaviour') { setBehaviour(e.data.behaviour); return }
   if (type === 'race') { race = e.data.race; return }
   if (type === 'advise') {
     const { lap, code, id } = e.data

@@ -143,3 +143,15 @@ footer{border-top:1px solid var(--line);color:var(--dim);font-size:12px;padding:
 @media (max-width:1280px){.racegrid{grid-template-columns:270px minmax(0,1fr)}.side{grid-column:1/-1;position:static;grid-template-columns:1fr 1fr}}
 @media (max-width:900px){.racegrid{display:flex;flex-direction:column}.racegrid>.side{order:1}.racegrid>.tower{order:2;width:100%}.racegrid>.charts{order:3;width:100%}.side{width:100%}.hero{grid-template-columns:1fr}.compare{grid-template-columns:1fr}.racegrid{grid-template-columns:1fr}.side{grid-template-columns:1fr}.tower{max-height:360px;overflow:auto}.controls{top:58px}.bar{gap:12px}.brand small{display:none}}
 @media (max-width:520px){nav.links a{padding:6px 8px}.bar .gh{display:none}.probs{grid-template-columns:repeat(2,1fr)}.imp{grid-template-columns:120px 1fr 50px}main{width:94%}}
+
+.two{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start}
+.fc div.faint{opacity:.38}
+.lead-row{display:grid;grid-template-columns:minmax(200px,340px) 1fr 60px 84px;gap:16px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
+.lead-row small{display:block;color:var(--muted);font-size:12px}
+.lead-row .track{height:12px;background:var(--panel2);border-radius:3px;overflow:hidden}
+.lead-row .track i{display:block;height:100%;background:#4a5664}
+.lead-row.on .track i{background:var(--accent)}
+.lead-row .num{text-align:right}
+@media (max-width:900px){.two{grid-template-columns:minmax(0,1fr)}.lead-row{grid-template-columns:1fr 60px}.lead-row .track{grid-column:1/-1;grid-row:2}.lead-row .num.muted{display:none}}
+.prose p+p{margin-top:12px}
+.hero h1{max-width:16ch}
