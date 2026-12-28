@@ -180,3 +180,20 @@ footer{border-top:1px solid var(--line);color:var(--dim);font-size:12px;padding:
 #askform input{flex:1;min-width:0;background:var(--bg);border:1px solid var(--line2);border-radius:9px;padding:10px 12px;color:var(--text);font:inherit;font-size:16px}
 #askform input:focus-visible,.chips button:focus-visible,#askform button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 #askform button{background:var(--accent);color:#160800;border:0;border-radius:9px;padding:0 16px;font-weight:700}
+
+.drivers h4{margin:18px 0 6px;font-size:13px;color:var(--muted);font-weight:600}
+.drivers h3+h4{margin-top:4px}
+.rate{display:grid;grid-template-columns:42px 1fr 64px;gap:10px;align-items:center;padding:6px 8px;border-radius:8px;color:var(--text);text-decoration:none}
+.rate:hover{background:var(--panel2)}
+.rate.on{background:var(--panel2);box-shadow:inset 3px 0 0 var(--c)}
+.rate:focus-visible{outline:2px solid var(--accent)}
+.rate .num{text-align:right;font:13px var(--mono)}
+.band{position:relative;height:16px}
+.band i{position:absolute}
+.band .zero{left:50%;top:-6px;bottom:-6px;width:1px;background:var(--line2)}
+.band .bar{top:5px;height:6px;border-radius:3px;background:var(--c);opacity:.38}
+.band .dot{top:3px;width:10px;height:10px;margin-left:-5px;border-radius:50%;background:var(--c)}
+.verdict{font-size:17px;line-height:1.45;margin:14px 0 8px}
+.dwho{border-left:4px solid var(--c);padding-left:12px}
+.dwho b{display:block;font-size:22px;letter-spacing:-.02em}
+.dwho span{color:var(--muted)}

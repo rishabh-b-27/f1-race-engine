@@ -13,8 +13,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from src.v2 import behaviour, circuit, combine, forecast, frame as framing, tyres
-from src.v2.prepare import CACHE
+from src.v2 import behaviour, circuit, combine, forecast, frame as framing, ratings, tyres
+from src.v2.prepare import CACHE, race_pace
 from src.v2.walk import OUT as WALK
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -260,6 +260,35 @@ def rating_history(races):
     return rows
 
 
+def driver_profiles(races, theta):
+    """Each 2025 driver's rating after the season, its history, and the team-mate record behind it."""
+    weekends = [{"season": q["event"]["year"], "entries": dict(zip(q["drivers"]["Driver"], q["drivers"]["Team"])),
+                 "quali": q["quali"], "race": race_pace(q["params"], q["frame"])} for q in races]
+    before, filt = ratings.run(weekends, theta)
+    last = races[-1]["drivers"]
+    now = filt.table(dict(zip(last["Driver"], last["Team"])))
+    out = []
+    for d in last.itertuples():
+        history = [[w["season"], q["event"]["round"], r(-b[d.Driver]["skill"]), r(1.645 * b[d.Driver]["skillSd"])]
+                   for w, q, b in zip(weekends, races, before) if d.Driver in b]
+        shared = {}
+        for w in weekends:
+            if d.Driver in w["entries"]:
+                for m, t in w["entries"].items():
+                    if m != d.Driver and t == w["entries"][d.Driver]:
+                        shared.setdefault((w["season"], m, t), []).append(w)
+        mates = []
+        for (year, m, team), ws in shared.items():
+            # Positive means this driver was faster than the team mate, in % of a lap.
+            gap = {k: [w[k][m] - w[k][d.Driver] for w in ws if m in w[k] and d.Driver in w[k]] for k in ("quali", "race")}
+            if len(gap["quali"]) >= 4:
+                mates.append({"year": year, "mate": m, "team": team, **{k: {
+                    "gap": r(np.median(v)) if v else None, "ahead": sum(x > 0 for x in v), "n": len(v)} for k, v in gap.items()}})
+        out.append({"code": d.Driver, "name": d.Name, "team": d.Team, "color": d.Color, "pace": r(-now[d.Driver]["skill"]),
+                    "range": r(1.645 * now[d.Driver]["skillSd"]), "car": r(-now[d.Driver]["car"]), "history": history, "mates": mates})
+    return sorted(out, key=lambda x: -x["pace"])
+
+
 def main():
     cache = pickle.load(CACHE.open("rb"))
     races, walk = cache["races"], pickle.load(WALK.open("rb"))
@@ -297,6 +326,7 @@ def main():
             "wet": max(payload["wetShare"].values()) > 0.3,
             "sc": sum(v == "SC" for v in payload["state"].values()), "vsc": sum(v == "VSC" for v in payload["state"].values())})
     (OUT / "season.json").write_text(json.dumps(clean(season), separators=(",", ":"), allow_nan=False))
+    (OUT / "drivers.json").write_text(json.dumps(clean(driver_profiles(races, cache["theta"])), separators=(",", ":"), allow_nan=False))
     (OUT / "behaviour.json").write_text(json.dumps(clean(beh), separators=(",", ":"), allow_nan=False))
     for x in board:
         print(f"{x['name']:32s} log loss {x['logLoss']:.4f}  exact {x['accuracy']:.3f}  within1 {x['within1']:.3f}  movers {x['movedLogLoss']:.3f}  gap CI {x['gap'][0]:.3f}..{x['gap'][1]:.3f}  ensemble better in {x['racesWon']}/{len(per)}")

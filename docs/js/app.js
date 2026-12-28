@@ -32,7 +32,7 @@ async function route() {
     const m = h.match(/^#\/race\/(\d+)(?:\/(\w+))?(?:\/(\d+))?/)
     if (m) return raceView(m[1], m[2], m[3] && +m[3])
     if (h.startsWith('#/model')) return modelView()
-    if (h.startsWith('#/drivers')) return driversView()
+    if (h.startsWith('#/drivers')) return driversView(h.split('/')[2])
     seasonView()
   } catch (err) {
     app.innerHTML = `<div class="empty">${esc(err.message)}</div>`
@@ -417,24 +417,69 @@ function renderAdvice(res) {
 }
 
 /* ---------------- drivers ---------------- */
-function driversView() {
+const signed = (v, d = 2) => `${v >= 0 ? '+' : '−'}${fmt(Math.abs(v), d)}`
+
+async function driversView(code) {
   navOn('drivers')
-  const last = season.ratings.at(-1), first = season.ratings[0]
-  const color = {}
-  for (const r of season.races) if (r.winner) color[r.winner.team] = r.winner.color
-  const list = Object.entries(last.drivers).map(([d, [skill, sd, car, team]]) => ({ d, skill: -skill, sd, car: -car, team })).sort((a, b) => b.skill - a.skill)
-  const H = 520, L = 60, R = 30, top = 20, bot = 46
-  const xs = list.map(z => z.car), ys = list.map(z => z.skill)
-  const lo = a => Math.min(...a) - 0.12, hi = a => Math.max(...a) + 0.12
-  const x = v => L + (v - lo(xs)) / (hi(xs) - lo(xs)) * (W - L - R), y = v => top + (hi(ys) - v) / (hi(ys) - lo(ys)) * (H - top - bot)
-  const dots = list.map(z => `<circle cx="${x(z.car)}" cy="${y(z.skill)}" r="6" fill="${z === list[0] ? 'var(--accent)' : '#7f8c9a'}"><title>${z.d} · ${z.team}</title></circle><text x="${x(z.car) + 10}" y="${y(z.skill) + 4}" style="fill:var(--text)">${z.d}</text>`).join('')
-  const bar = list.map((z, i) => `<tr><td>${i + 1}. ${z.d} <span class="muted">${esc(z.team)}</span></td><td>${z.skill >= 0 ? '+' : ''}${fmt(z.skill, 2)}%</td><td class="muted">±${fmt(1.64 * z.sd, 2)}</td><td>${z.car >= 0 ? '+' : ''}${fmt(z.car, 2)}%</td></tr>`).join('')
-  app.innerHTML = `<section class="hero" style="grid-template-columns:1fr;padding-bottom:10px"><div><h3>Before the ${esc(last.race)}</h3><h1>Driver or car?</h1>
-    <p class="lead">A Kalman filter splits every weekend's pace into two parts. Team mates share a car, so the gap between them is the driver. It starts from zero in 2022 and is given no opinions about anyone.</p></div></section>
-  <section class="section two"><div class="panel chart"><h3>Up is a faster driver, right is a faster car</h3><svg viewBox="0 0 ${W} ${H}">
-    <line x1="${x(0)}" x2="${x(0)}" y1="${top}" y2="${H - bot}" stroke="var(--line2)"/><line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" stroke="var(--line2)"/>
-    <text x="${W - R}" y="${H - 14}" text-anchor="end">faster car →</text><text x="${L}" y="${H - 14}">← slower car</text><text x="${L - 40}" y="${top + 4}">faster ↑</text>${dots}</svg></div>
-    <div class="panel" style="overflow:auto"><table class="tbl"><tr><th>Driver</th><th>Skill</th><th>90% range</th><th>Car</th></tr>${bar}</table><p class="note">Percent of lap time against this grid's average. 0.1% is about a tenth of a second a lap. It measures one-lap and race pace only, not racecraft or consistency.</p></div></section>`
+  const list = await getJSON('data/drivers.json')
+  const me = list.find(z => z.code === (code || '').toUpperCase()) || list[0]
+  const M = Math.max(...list.map(z => Math.abs(z.pace) + z.range)) * 1.04, at = v => (v + M) / (2 * M) * 100
+  const group = z => z.pace - z.range > 0 ? 0 : z.pace + z.range < 0 ? 2 : 1
+  const names = ['Clearly faster than average', 'Too close to call', 'Clearly slower than average']
+  const line = z => `<a class="rate ${z === me ? 'on' : ''}" href="#/drivers/${z.code}" style="--c:${esc(z.color)}" aria-label="${esc(z.name)}, ${signed(z.pace)} percent, give or take ${fmt(z.range, 2)}">
+    <b>${z.code}</b><span class="band"><i class="zero"></i><i class="bar" style="left:${at(z.pace - z.range)}%;width:${at(z.pace + z.range) - at(z.pace - z.range)}%"></i><i class="dot" style="left:${at(z.pace)}%"></i></span><span class="num">${signed(z.pace)}%</span></a>`
+  const groups = names.map((n, g) => { const k = list.filter(z => group(z) === g); return k.length ? `<h4>${n}</h4>${k.map(line).join('')}` : '' }).join('')
+
+  app.innerHTML = `<section class="hero" style="grid-template-columns:1fr;padding-bottom:10px"><div><h3>After the ${season.year} season</h3><h1>Driver or car?</h1>
+    <p class="lead">Team mates drive the same car, so the gap between them says something about the driver. This page estimates how much pace each driver adds, from 2022 to ${season.year}. Pick a driver to see the evidence.</p></div></section>
+  <section class="section two drivers">
+    <div class="panel"><h3>Pace the driver adds</h3>${groups}
+      <p class="note">The dot is the best estimate and the bar is the 90% range. If two bars overlap a lot, the order between them means little. 0.1% is about 0.09s on a 90 second lap.</p></div>
+    <div class="panel" id="why">${whyDriver(me, group(me), c => list.find(k => k.code === c)?.name.split(' ').at(-1) || c)}</div>
+  </section>
+  <section class="section"><div class="head"><h2>Driver and car together</h2><span class="muted">Up is a faster driver, right is a faster car</span></div><div class="panel chart">${driverMap(list, me)}</div></section>
+  <section class="section prose"><h2>What this can and can't say</h2>
+    <p>It covers qualifying and race pace since 2022 only. Titles and seasons before that are not in the data. It does not measure overtaking, starts, tyre management, wet-weather skill or experience.</p>
+    <p>Everything is relative. A driver who loses to a very quick team mate is marked down less than one who loses to a slow one, but the link between teams depends on drivers who have switched, so comparing across teams is less certain than comparing team mates.</p>
+    <p>The filter treats driver pace as nearly constant, so it reacts slowly when someone improves, declines or needs time to adapt to a new car.</p></section>`
+  if (code && innerWidth < 900) $('#why').scrollIntoView({ block: 'start' })
+}
+
+function whyDriver(z, g, surname) {
+  const last = z.name.split(' ').at(-1), sec = Math.abs(z.pace) * 0.9
+  const verdict = g === 1 ? `Too close to call. The best guess is ${fmt(sec, 2)}s a lap ${z.pace >= 0 ? 'faster' : 'slower'} than the average driver on this grid, but the range includes zero.`
+    : `About ${fmt(sec, 2)}s a lap ${g ? 'slower' : 'faster'} than the average driver on this grid, and the range agrees.`
+  const recent = z.mates.filter(m => m.year === season.year).at(-1)
+  const story = recent ? `<p>In ${recent.year}, ${esc(last)} out-qualified ${esc(surname(recent.mate))} ${recent.quali.ahead} times in ${recent.quali.n}, and had the better race pace ${recent.race.ahead} times in ${recent.race.n}.</p>` : ''
+  const cell = k => k.n ? `<td class="${k.gap > 0 ? 'win' : ''}">${signed(k.gap)}% <span class="muted">${k.ahead}/${k.n}</span></td>` : '<td class="muted">–</td>'
+  const H = 210, L = 46, R = 14, top = 12, bot = 26, n = z.history.length
+  const lo = Math.min(0, ...z.history.map(h => h[2] - h[3])) - 0.03, hi = Math.max(0, ...z.history.map(h => h[2] + h[3])) + 0.03
+  const x = i => L + i / Math.max(1, n - 1) * (560 - L - R), y = v => top + (hi - v) / (hi - lo) * (H - top - bot)
+  const area = [...z.history.map((h, i) => `${x(i)},${y(h[2] + h[3])}`), ...z.history.map((h, i) => `${x(i)},${y(h[2] - h[3])}`).reverse()].join(' ')
+  const years = z.history.map((h, i) => i === 0 || h[0] !== z.history[i - 1][0] ? `<text x="${x(i)}" y="${H - 6}">${h[0]}</text><line x1="${x(i)}" x2="${x(i)}" y1="${top}" y2="${H - bot}" stroke="var(--line)"/>` : '').join('')
+  const chart = n > 1 ? `<h3 style="margin-top:22px">How the estimate moved</h3><svg viewBox="0 0 560 ${H}">${years}<line x1="${L}" x2="${560 - R}" y1="${y(0)}" y2="${y(0)}" stroke="var(--line2)"/><text x="${L - 6}" y="${y(0) + 4}" text-anchor="end">avg</text>
+    <polygon points="${area}" fill="${esc(z.color)}" opacity=".18"/><polyline points="${z.history.map((h, i) => `${x(i)},${y(h[2])}`).join(' ')}" fill="none" stroke="${esc(z.color)}" stroke-width="2.5"/></svg>` : ''
+  return `<div class="dwho" style="--c:${esc(z.color)}"><b>${esc(z.name)}</b><span>${esc(z.team)}</span></div>
+    <p class="verdict">${verdict}</p>${story}
+    <h3 style="margin-top:22px">Against each team mate</h3><table class="tbl"><tr><th>Season</th><th>Qualifying</th><th>Race pace</th></tr>
+    ${z.mates.map(m => `<tr><td>${m.year} vs ${m.mate} <span class="muted">${esc(m.team)}</span></td>${cell(m.quali)}${cell(m.race)}</tr>`).join('')}</table>
+    <p class="note">Typical gap (plus means ${esc(last)} was faster), then how often ${esc(last)} was ahead.</p>${chart}`
+}
+
+function driverMap(list, me) {
+  const H = 470, L = 60, R = 40, top = 24, bot = 46
+  const pad = a => [Math.min(...a) - 0.12, Math.max(...a) + 0.12], [x0, x1] = pad(list.map(z => z.car)), [y0, y1] = pad(list.map(z => z.pace))
+  const x = v => L + (v - x0) / (x1 - x0) * (W - L - R), y = v => top + (y1 - v) / (y1 - y0) * (H - top - bot)
+  const taken = []                                   // label boxes already placed, so names never collide
+  const dots = [me, ...list.filter(z => z !== me)].map(z => {
+    const px = x(z.car), py = y(z.pace)
+    const free = l => ![...taken, ...list.filter(k => k !== z).map(k => [x(k.car) - 7, y(k.pace) - 7, x(k.car) + 7, y(k.pace) + 7])].some(t => l < t[2] && l + 30 > t[0] && py - 7 < t[3] && py + 7 > t[1])
+    const side = !free(px + 11) && free(px - 41), l = side ? px - 41 : px + 11
+    taken.push([l, py - 7, l + 30, py + 7])
+    return `<a href="#/drivers/${z.code}"><circle cx="${x(z.car)}" cy="${y(z.pace)}" r="${z === me ? 8 : 6}" fill="${esc(z.color)}" ${z === me ? 'stroke="#fff" stroke-width="2"' : ''}><title>${esc(z.name)} · ${esc(z.team)}</title></circle><text x="${x(z.car) + (side ? -11 : 11)}" y="${y(z.pace) + 4}" ${side ? 'text-anchor="end"' : ''} style="fill:var(--text)${z === me ? ';font-weight:700' : ''}">${z.code}</text></a>`
+  }).reverse().join('')
+  return `<svg viewBox="0 0 ${W} ${H}"><line x1="${x(0)}" x2="${x(0)}" y1="${top}" y2="${H - bot}" stroke="var(--line2)"/><line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" stroke="var(--line2)"/>
+    <text x="${W - R}" y="${H - 14}" text-anchor="end">faster car →</text><text x="${L}" y="${H - 14}">← slower car</text><text x="${L - 50}" y="${top}">faster driver ↑</text>${dots}</svg>`
 }
 
 /* ---------------- model ---------------- */
