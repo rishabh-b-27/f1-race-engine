@@ -44,6 +44,12 @@ Pause a race on any lap and ask in plain words: "best strategy for Piastri", "wh
 
 **It cannot see ahead.** `docs/js/snapshot.js` builds a frozen copy of the race holding only what was timed before the chosen driver crossed the line, including for cars behind that had not finished the lap. `tests/snapshot.test.mjs` scrambles everything after that moment in all 24 races and checks that all 768 answers stay identical.
 
+### Driver types and cards
+
+`src/v2/skills.py` measures eight driver skills in ways that cancel the car, then checks whether each one repeats between random halves of the 92 races. The six that do (pace, qualifying, rain, starts, overtaking, tyre care) go into k-means. Verstappen lands in a group of one: first at five skills, 17th at tyre care. The groups are moderately stable: drivers in the same group stay together in 60% of resampled reruns.
+
+`src/v2/facts.py` writes the card facts from computed numbers, such as how unlikely the pass model thought an overtake was. Being *extra* good in the rain compared with your own dry pace did not repeat at all, so the site does not claim it.
+
 ### Strategist check
 
 811 moments in dry races: stop in the next 6 laps, or stay out?
@@ -66,6 +72,7 @@ python -m src.v2.prepare          # lap tables, pace models, ratings (1 min)
 python -m src.v2.ablate           # optional: what each part of the network adds
 python -m src.v2.walk             # train and forecast race by race (about 17 min on 2 CPU cores)
 python -m src.v2.build            # scores and website data
+python -m src.v2.cards            # driver skills, k-means groups and card facts
 node scripts/backtest.mjs         # strategist check
 pytest tests/v2
 node --test tests/snapshot.test.mjs # proves the assistant cannot see ahead

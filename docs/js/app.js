@@ -32,6 +32,8 @@ async function route() {
     const m = h.match(/^#\/race\/(\d+)(?:\/(\w+))?(?:\/(\d+))?/)
     if (m) return raceView(m[1], m[2], m[3] && +m[3])
     if (h.startsWith('#/model')) return modelView()
+    if (h.startsWith('#/cards')) return cardsView(h.split('/')[2])
+    if (h.startsWith('#/types')) return typesView()
     if (h.startsWith('#/drivers')) return driversView(h.split('/')[2])
     seasonView()
   } catch (err) {
@@ -480,6 +482,79 @@ function driverMap(list, me) {
   }).reverse().join('')
   return `<svg viewBox="0 0 ${W} ${H}"><line x1="${x(0)}" x2="${x(0)}" y1="${top}" y2="${H - bot}" stroke="var(--line2)"/><line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" stroke="var(--line2)"/>
     <text x="${W - R}" y="${H - 14}" text-anchor="end">faster car →</text><text x="${L}" y="${H - 14}">← slower car</text><text x="${L - 50}" y="${top}">faster driver ↑</text>${dots}</svg>`
+}
+
+/* ---------------- driver types (k-means) ---------------- */
+const lastName = d => d.name.replace(/ Jr\.$/, '').split(' ').at(-1)
+const nth = n => n + (n % 100 > 10 && n % 100 < 14 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th')
+const GROUP_COLOR = ['#ff6a2b', '#4da3ff', '#35c48d', '#c58bff']
+
+async function typesView() {
+  navOn('types')
+  const data = await getJSON('data/cards.json'), used = data.skills.filter(k => k.used), ds = data.drivers
+  const shade = z => `background:${z >= 0 ? `rgba(53,196,141,${Math.min(0.85, z / 2.5 * 0.85).toFixed(2)})` : `rgba(240,90,90,${Math.min(0.7, -z / 2.5 * 0.7).toFixed(2)})`}`
+  const rowOf = d => `<tr><th scope="row"><a href="#/cards/${d.code}">${esc(lastName(d))}</a></th>${used.map(k => { const v = d.skills[k.key]; return v ? `<td style="${shade(v[0])}" title="${esc(d.name)}, ${esc(k.name)}: ${nth(v[1])}">${v[1]}</td>` : '<td class="muted">–</td>' }).join('')}</tr>`
+  const table = data.groups.map((g, i) => { const m = ds.filter(d => d.group === i).sort((a, b) => b.xy[0] - a.xy[0])
+    return `<tbody><tr class="ghead"><td colspan="${used.length + 1}"><b style="color:${GROUP_COLOR[i]}">${esc(g.name)}</b><span>${esc(g.about)}</span></td></tr>${m.map(rowOf).join('')}</tbody>` }).join('')
+  // Skill ranks far better than the same driver's usual rank.
+  const hidden = ds.flatMap(d => { const r = used.filter(k => d.skills[k.key]).map(k => [k, d.skills[k.key][1]]); return r.map(([k, n]) => ({ d, k, n, usual: r.filter(z => z[0] !== k).reduce((a, z) => a + z[1], 0) / (r.length - 1) })) })
+    .filter(h => h.n <= 5).sort((a, b) => (b.usual - b.n) - (a.usual - a.n))
+  const seen = new Set(), special = hidden.filter(h => !seen.has(h.d.code) && seen.add(h.d.code)).slice(0, 5)
+  const H = 440, P = 50, xs = ds.map(d => d.xy[0]), ys = ds.map(d => d.xy[1])
+  const x = v => P + (v - Math.min(...xs)) / (Math.max(...xs) - Math.min(...xs)) * (W - 2 * P - 40), y = v => H - 40 - (v - Math.min(...ys)) / (Math.max(...ys) - Math.min(...ys)) * (H - 80)
+  const left = d => ds.some(o => o !== d && x(o.xy[0]) > x(d.xy[0]) && x(o.xy[0]) - x(d.xy[0]) < 62 && Math.abs(y(o.xy[1]) - y(d.xy[1])) < 17)   // label would hit a neighbour
+  const f = data.fit
+  app.innerHTML = `<section class="hero" style="grid-template-columns:1fr;padding-bottom:10px"><div><h3>K-means on 92 races</h3><h1>Four types of driver</h1>
+    <p class="lead">Six skills, measured so the car matters as little as possible. The computer then sorted the grid into groups without being told who anyone is. One driver got a group to himself.</p></div></section>
+  <section class="section two types">
+    <div class="panel" style="overflow:auto"><h3>Rank out of 20 on each skill</h3><table class="heat"><thead><tr><th></th>${used.map(k => `<th title="${esc(k.how)}">${esc(k.name)}</th>`).join('')}</tr></thead>${table}</table>
+      <p class="note">Green is better than average, red is worse. A dash means too few laps to judge.</p></div>
+    <div><div class="panel"><h3>Hidden strengths</h3>${special.map(h => `<div class="hid"><b>${esc(lastName(h.d))}</b><span>${nth(h.n)} ${h.k.key === 'rain' ? 'in the <em>rain</em>' : `at <em>${esc(h.k.name.toLowerCase())}</em>`}, about ${nth(Math.round(h.usual))} at everything else</span></div>`).join('')}
+      <p class="note">Rain rests on only ${data.wetRaces} wet races, so read it as a hint.</p></div>
+    <div class="panel chart" style="margin-top:14px"><h3>Map of the grid</h3><svg viewBox="0 0 ${W} ${H}">${ds.map(d => `<a href="#/cards/${d.code}"><circle cx="${x(d.xy[0])}" cy="${y(d.xy[1])}" r="9" fill="${GROUP_COLOR[d.group]}"/><text x="${x(d.xy[0]) + (left(d) ? -14 : 14)}" y="${y(d.xy[1]) + 6}" ${left(d) ? 'text-anchor="end"' : ''} style="fill:var(--text);font-size:17px">${d.code}</text></a>`).join('')}</svg>
+      <p class="note">Close together means similar across all six skills. Colours are the four groups.</p></div></div>
+  </section>
+  <section class="section two"><div class="panel"><h3>Which skills are real?</h3><table class="tbl"><tr><th>Skill</th><th>Repeats?</th></tr>${data.skills.map(k => `<tr><td>${esc(k.name)} <span class="muted">${esc(k.how)}</span></td><td class="${k.used ? 'win' : 'muted'}">${fmt(k.repeat, 2)}</td></tr>`).join('')}</table>
+    <p class="note">Split the races in half at random and rank drivers in each half. 1 means the two halves agree perfectly, 0 means the skill is luck. The six in green were used. Being <em>extra</em> good in the rain compared with your own dry pace scored about zero, so “rain specialist” is not something four seasons of data can prove. Being fast in the rain does repeat.</p></div>
+    <div class="panel"><h3>How solid are the groups?</h3><p>Reasonable, not perfect. Drivers in the same group stay together in ${pct(f.together)} of reruns on resampled races. Drivers in different groups end up together in ${pct(f.apart)}.</p>
+    <p style="margin-top:10px">Shuffling the skills between drivers gives groups this clean about ${Math.max(1, Math.round(f.p * 100))} times in 100. Two groups would separate slightly better than four, but four says more. The group names are ours, not the algorithm's.</p></div></section>`
+}
+
+/* ---------------- collection cards ---------------- */
+async function cardsView(code) {
+  navOn('cards')
+  const data = await getJSON('data/cards.json'), used = data.skills.filter(k => k.used), want = (code || '').toUpperCase()
+  const stat = (v, l) => `<span><b>${v}</b>${l}</span>`
+  const card = d => {
+    const c = d.career, g = data.groups[d.group]
+    return `<div class="tc" id="card-${d.code}" data-group="${d.group}" style="--c:${esc(d.color)}"><div class="tcin">
+      <div class="face front"><div class="tctop"><span>${esc(d.team)}</span><span>${d.code}</span></div><div class="cnum" aria-hidden="true">${esc(d.number)}</div>
+        <h2>${esc(d.name)}</h2><div class="kind">${esc(g.name)}</div>
+        <div class="bars">${used.map(k => { const v = d.skills[k.key]; return `<div><span>${esc(k.name)}</span><i><u style="width:${v ? (21 - v[1]) * 5 : 0}%"></u></i><b>${v ? nth(v[1]) : '–'}</b></div>` }).join('')}</div>
+        <div class="stats">${stat(c.starts, 'starts')}${stat(c.wins, 'wins')}${stat(c.podiums, 'podiums')}${stat(c.lapsLed.toLocaleString('en'), 'laps led')}</div></div>
+      <div class="face back"><div class="tctop"><span>${esc(d.name)}</span><span>#${esc(d.number)}</span></div>
+        <div class="facts">${d.facts.map(f => `<div><b>${esc(f.title)}</b><p>${esc(f.text)}</p></div>`).join('')}</div>
+        <div class="stats six">${stat(c.passes, 'overtakes')}${stat(c.topTen, 'top tens')}${stat(c.best ? 'P' + c.best : '–', 'best')}${stat(fmt(c.avgGrid, 1), 'avg grid')}${stat(fmt(c.avgFinish, 1), 'avg finish')}${stat(c.retired, 'retired')}</div></div>
+      </div><button class="flip" aria-pressed="false" aria-label="Flip ${esc(d.name)}'s card"></button></div>`
+  }
+  const order = [...data.drivers].sort((a, b) => a.group - b.group || b.xy[0] - a.xy[0])
+  app.innerHTML = `<section class="hero" style="grid-template-columns:1fr;padding-bottom:10px"><div><h3>2025 grid · Grands Prix since 2022</h3><h1>Collect the grid</h1>
+    <p class="lead">Tap a card to flip it. The facts on the back are worked out from every lap in this engine and the odds its own models gave.</p></div></section>
+  <section class="section"><div class="chips tabs"><button data-g="" class="on">All 20</button>${data.groups.map((g, i) => `<button data-g="${i}">${esc(g.name)}</button>`).join('')}<button id="flipall">Flip all</button></div>
+    <div class="deck">${order.map(card).join('')}</div>
+    <p class="note">Skill ranks are out of the 20 drivers. Sprints are not counted. An overtake here is a place gained on track under green between lap 4 and the flag, with no pit stop or car trouble involved. “Against the odds” covers 2025 only, using forecasts made before the model had seen that race.</p></section>`
+  const flip = (el, on = !el.classList.contains('flipped')) => {
+    el.classList.toggle('flipped', on); el.querySelector('.flip').setAttribute('aria-pressed', on)
+    el.querySelector('.front').setAttribute('aria-hidden', on); el.querySelector('.back').setAttribute('aria-hidden', !on)
+  }
+  document.querySelectorAll('.tc').forEach(el => { flip(el, false); el.querySelector('.flip').onclick = () => { flip(el); history.replaceState(null, '', '#/cards/' + el.id.slice(5)) } })
+  document.querySelectorAll('.tabs [data-g]').forEach(b => b.onclick = () => {
+    document.querySelectorAll('.tabs [data-g]').forEach(z => z.classList.toggle('on', z === b))
+    document.querySelectorAll('.tc').forEach(el => { el.hidden = b.dataset.g !== '' && el.dataset.group !== b.dataset.g })
+  })
+  $('#flipall').onclick = () => { const all = [...document.querySelectorAll('.tc:not([hidden])')], on = all.some(e => !e.classList.contains('flipped')); all.forEach(e => flip(e, on)) }
+  const el = want && document.getElementById('card-' + want)
+  if (el) { flip(el, true); el.scrollIntoView({ block: 'center' }) }
 }
 
 /* ---------------- model ---------------- */

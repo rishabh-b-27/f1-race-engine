@@ -197,3 +197,49 @@ footer{border-top:1px solid var(--line);color:var(--dim);font-size:12px;padding:
 .dwho{border-left:4px solid var(--c);padding-left:12px}
 .dwho b{display:block;font-size:22px;letter-spacing:-.02em}
 .dwho span{color:var(--muted)}
+
+/* driver types */
+.types{grid-template-columns:1.25fr 1fr}
+.heat{width:100%;border-collapse:separate;border-spacing:3px;font-size:13px}
+.heat thead th{font-size:11.5px;color:var(--muted);font-weight:600;padding:4px 2px}
+.heat th[scope]{text-align:left;font-weight:600;padding-right:8px}
+.heat th a{color:var(--text);text-decoration:none}.heat th a:hover{text-decoration:underline}
+.heat tbody td{text-align:center;border-radius:5px;padding:5px 2px;font:600 13px var(--mono);min-width:44px}
+.heat .ghead td{text-align:left;padding:16px 0 4px;font:inherit}
+.heat .ghead b{display:block;font-size:15px}.heat .ghead span{color:var(--muted);font-size:12.5px}
+.hid{padding:9px 0;border-bottom:1px solid var(--line)}
+.hid b{display:block}.hid span{color:#c9d2db;font-size:13.5px}.hid em{font-style:normal;color:var(--good);font-weight:600}
+/* collection cards */
+.tabs{margin-bottom:18px}.tabs button.on{border-color:var(--accent);color:var(--text)}
+#flipall{margin-left:auto}
+.deck{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:20px}
+.tc{position:relative;height:510px;perspective:1400px}
+.tc[hidden]{display:none}
+.tcin{position:absolute;inset:0;transform-style:preserve-3d;transition:transform .55s cubic-bezier(.3,.8,.3,1)}
+.tc:hover .tcin{transform:rotateY(-5deg) rotateX(2deg)}
+.tc.flipped .tcin{transform:rotateY(180deg)}
+.tc.flipped:hover .tcin{transform:rotateY(175deg) rotateX(2deg)}
+.face{position:absolute;inset:0;backface-visibility:hidden;-webkit-backface-visibility:hidden;border-radius:16px;overflow:hidden;padding:18px;display:flex;flex-direction:column;
+  border:2px solid var(--c);background:linear-gradient(160deg,color-mix(in srgb,var(--c) 42%,#0c0f13),#0c0f13 58%)}
+.face.back{transform:rotateY(180deg);background:#0e1217}
+.tctop{display:flex;justify-content:space-between;font-size:12.5px;font-weight:600;color:#e5eaf0}
+.front .cnum{position:absolute;right:10px;top:22px;font-size:132px;line-height:1;font-weight:800;letter-spacing:-.07em;color:#fff;opacity:.16}
+.front h2{margin-top:92px;font-size:29px;line-height:1.05;letter-spacing:-.03em;max-width:9ch;min-height:61px;display:flex;align-items:flex-end}
+.kind{margin-top:7px;font-size:13px;font-weight:600;color:#fff;opacity:.85}
+.bars{margin-top:auto;display:grid;gap:8px}
+.bars>div{display:grid;grid-template-columns:84px 1fr 36px;gap:10px;align-items:center;font-size:12.5px}
+.bars i{height:6px;border-radius:3px;background:rgba(255,255,255,.12);overflow:hidden}
+.bars u{display:block;height:100%;background:#fff;border-radius:3px}
+.bars b{text-align:right;font:600 12px var(--mono)}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:16px;padding-top:13px;border-top:1px solid rgba(255,255,255,.14)}
+.stats span{font-size:11px;color:#aeb8c3}.stats b{display:block;font-size:18px;color:#fff;letter-spacing:-.02em}
+.stats.six{grid-template-columns:repeat(3,1fr);margin-top:auto;padding-top:10px;gap:4px 6px}.stats.six b{font-size:15px}
+.facts{margin-top:12px;display:grid;gap:10px}
+.facts b{font-size:13px;color:color-mix(in srgb,var(--c) 60%,#fff)}.facts p{font-size:12.6px;line-height:1.4;color:#dbe2e9;margin-top:1px}
+.flip{position:absolute;inset:0;background:none;border:0;border-radius:16px;cursor:pointer}
+.flip:focus-visible{outline:3px solid var(--accent);outline-offset:4px}
+@media (max-width:900px){.types{grid-template-columns:minmax(0,1fr)}.heat tbody td{min-width:36px}}
+
+@media (prefers-reduced-motion:reduce){.tcin{transition:none}.tc:hover .tcin{transform:none}.tc.flipped .tcin,.tc.flipped:hover .tcin{transform:rotateY(180deg)}}
+@media (max-width:640px){.bar{gap:8px}.brand{font-size:0;gap:0}.bar .gh{display:none}nav.links{flex:1;justify-content:space-between;gap:0}nav.links a{padding:8px 9px;font-size:14px}
+.heat{border-spacing:2px}.heat thead th{font-size:9px}.heat tbody td{min-width:0;padding:5px 0;font-size:12px}.heat th[scope]{font-size:12px;padding-right:4px}}
