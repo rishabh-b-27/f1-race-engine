@@ -1,5 +1,5 @@
-// Two tests of the Pitlane Strategist on real 2025 races, each run twice:
-// once with the original fixed rules, once with behaviour learned from 2022-24.
+// Two tests of the Pitlane Strategist on one real season, each race run twice:
+// once with the original fixed rules, once with behaviour learned from other seasons.
 //
 //   1. Field test. At 25, 50 and 75% distance, simulate the rest of the race and
 //      score the finish odds it gives every car against the real result.
@@ -7,16 +7,17 @@
 //      using a frozen snapshot, and check "stop within six laps, or stay out" against what
 //      the team did. Laps where teams stayed out count as much as laps where they stopped.
 //
-//   node scripts/backtest.mjs [runs]
+//   node scripts/backtest.mjs YEAR [runs] [part/parts]
 import fs from 'node:fs'
 import path from 'node:path'
 import { advise, fieldOdds, setBehaviour } from '../docs/js/strategist.js'
 import { freeze } from '../docs/js/snapshot.js'
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
-const dir = path.join(root, 'docs', 'data')
-const runs = +(process.argv[2] || 60)
-const [part, parts] = (process.argv[3] || '0/1').split('/').map(Number)   // split races across processes
+const year = process.argv[2] || '2026'
+const dir = path.join(root, 'docs', 'data', year)
+const runs = +(process.argv[3] || 60)
+const [part, parts] = (process.argv[4] || '0/1').split('/').map(Number)   // split races across processes
 const season = JSON.parse(fs.readFileSync(path.join(dir, 'season.json')))
 setBehaviour(JSON.parse(fs.readFileSync(path.join(dir, 'behaviour.json'))))
 const SOON = 6
@@ -64,10 +65,10 @@ for (const [ri, r] of season.races.entries()) {
   }
   console.log(r.name, wall.learned, wall.fixed)
 }
-const save = path.join(root, 'data', 'processed', `backtest-${part}.json`)
+const save = path.join(root, 'data', 'processed', `backtest-${year}-${part}.json`)
 fs.writeFileSync(save, JSON.stringify({ field, wall }))
 // The last process to finish merges every part.
-const files = Array.from({ length: parts }, (_, k) => path.join(root, 'data', 'processed', `backtest-${k}.json`))
+const files = Array.from({ length: parts }, (_, k) => path.join(root, 'data', 'processed', `backtest-${year}-${k}.json`))
 if (files.every(f => fs.existsSync(f))) {
   const all = files.map(f => JSON.parse(fs.readFileSync(f)))
   const rows = m => all.flatMap(a => a.field[m])

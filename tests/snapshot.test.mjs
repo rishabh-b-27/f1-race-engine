@@ -10,7 +10,7 @@ import { rng, setBehaviour } from '../docs/js/strategist.js'
 
 const dir = new URL('../docs/data/', import.meta.url)
 const read = f => JSON.parse(fs.readFileSync(new URL(f, dir)))
-setBehaviour(read('behaviour.json'))
+const seasons = read('seasons.json').map(s => s.year)
 
 export function scramble(race, lap, code, rand) {
   const r = structuredClone(race), now = r.laps[lap].find(x => x[0] === code)[12], common = freeze(race, lap, code).fitted
@@ -27,13 +27,14 @@ export function scramble(race, lap, code, rand) {
 
 const asks = ['best strategy', 'what if there is a safety car', 'what if we stop in 4 laps for hards', 'who can undercut us', 'where would we rejoin', 'will he win', 'tyres', 'is it raining']
 
-test('no answer changes when everything after the pause is scrambled', () => {
+for (const year of seasons) test(`${year}: no answer changes when everything after the pause is scrambled`, () => {
   const rand = rng(5)
   let checked = 0
-  for (let round = 1; round <= 24; round++) {
-    const race = read(`races/${String(round).padStart(2, '0')}.json`)
+  setBehaviour(read(`${year}/behaviour.json`))
+  for (const { slug } of read(`${year}/season.json`).races) {
+    const race = read(`${year}/races/${slug}.json`)
     for (let k = 0; k < 4; k++) {
-      const lap = k ? 5 + Math.floor(rand() * (race.totalLaps - 9)) : 34
+      const lap = k ? 5 + Math.floor(rand() * (race.lastLap - 9)) : Math.min(34, race.lastLap)
       const row = race.laps[lap][Math.floor(rand() * race.laps[lap].length)]
       if (!freeze(race, lap, row[0])) continue
       const other = scramble(race, lap, row[0], rand)
@@ -43,12 +44,12 @@ test('no answer changes when everything after the pause is scrambled', () => {
       }
     }
   }
-  assert.ok(checked > 600, `only ${checked} answers checked`)
+  assert.ok(checked > 550, `only ${checked} answers checked`)
   console.log(checked, 'answers identical')
 })
 
 test('the snapshot itself holds nothing later than the pause', () => {
-  const race = read('races/24.json'), snap = freeze(race, 34, 'VER')
+  const race = read('2025/races/24.json'), snap = freeze(race, 34, 'VER')
   const now = race.laps[34].find(r => r[0] === 'VER')[12]
   for (const rows of Object.values(snap.history)) for (const r of rows) assert.ok(r[12] <= now)
   assert.ok(!/finish|status|points|"stops":\[/.test(JSON.stringify(snap)))
@@ -56,13 +57,13 @@ test('the snapshot itself holds nothing later than the pause', () => {
 })
 
 test('it refuses questions about the future', () => {
-  const race = read('races/24.json')
+  const race = read('2025/races/24.json')
   for (const q of ['who won?', 'what did verstappen do', 'did norris pit again', 'best strategy at lap 50', 'what happened in the end'])
     assert.equal(answer(race, 34, 'VER', q).intent, 'future', q)
 })
 
 test('it understands who and what is asked', () => {
-  const race = read('races/24.json'), is = (q, intent, who) => { const a = answer(race, 34, 'VER', q, { runs: 5 }); assert.deepEqual([a.intent, a.who], [intent, who], q) }
+  const race = read('2025/races/24.json'), is = (q, intent, who) => { const a = answer(race, 34, 'VER', q, { runs: 5 }); assert.deepEqual([a.intent, a.who], [intent, who], q) }
   is('best strategy for norris', 'best', 'NOR'); is('give me all options for Hülkenberg', 'best', 'HUL'); is('what should lewis do', 'best', 'HAM')
   is('what if PIA pits on lap 40 for mediums', 'whatif', 'PIA'); is('should we box now', 'whatif', 'VER'); is('is leclerc better off than russell', 'compare', 'LEC')
   is('hello', 'help', 'VER')

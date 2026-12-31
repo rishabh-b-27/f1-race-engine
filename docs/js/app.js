@@ -9,7 +9,8 @@ const CLASS_LABEL = ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9+', 'DNF
 const fmt = (x, d = 1) => x === null || x === undefined || Number.isNaN(x) ? '–' : Number(x).toFixed(d)
 const pct = x => Math.round(x * 100) + '%'
 
-let season = null
+let seasons = null, season = null              // every season's summary, and the one on screen
+const latest = () => seasons.at(-1).year
 const cache = new Map()
 let view = { race: null, lap: 1, sel: null, playing: false, speed: 1, live: true, chat: [], timer: null, reqId: 0, worker: null }
 
@@ -22,19 +23,27 @@ async function getJSON(url) {
   return data
 }
 
+async function useSeason(year) {
+  seasons = seasons || await getJSON('data/seasons.json')
+  const y = seasons.some(s => s.year === +year) ? +year : latest()
+  season = await getJSON(`data/${y}/season.json`)
+}
+const span = ([a, b]) => a === b ? String(a) : `${a}–${String(b).slice(2)}`
+const yearTabs = page => `<nav class="years" aria-label="Season">${[...seasons].reverse().map(s => `<a href="#/${page}/${s.year}" ${s.year === season.year ? 'class="on" aria-current="page"' : ''}>${s.year}</a>`).join('')}</nav>`
+
 function navOn(name) { document.querySelectorAll('[data-nav]').forEach(a => a.classList.toggle('on', a.dataset.nav === name)) }
 
 async function route() {
   stop()
   const h = location.hash || '#/'
   try {
-    season = season || await getJSON('data/season.json')
-    const m = h.match(/^#\/race\/(\d+)(?:\/(\w+))?(?:\/(\d+))?/)
-    if (m) return raceView(m[1], m[2], m[3] && +m[3])
-    if (h.startsWith('#/model')) return modelView()
-    if (h.startsWith('#/cards')) return cardsView(h.split('/')[2])
-    if (h.startsWith('#/types')) return typesView()
-    if (h.startsWith('#/drivers')) return driversView(h.split('/')[2])
+    const m = h.match(/^#\/race\/(?:(\d{4})\/)?(\d{1,2})(?:\/(\w+))?(?:\/(\d+))?/)
+    if (m) { await useSeason(m[1] || 2025); return await raceView(m[2], m[3], m[4] && +m[4]) }   // links from before other seasons existed mean 2025
+    await useSeason(h.match(/^#\/(?:season|model)\/(\d{4})/)?.[1])
+    if (h.startsWith('#/model')) return await modelView()
+    if (h.startsWith('#/cards')) return await cardsView(h.split('/')[2])
+    if (h.startsWith('#/types')) return await typesView()
+    if (h.startsWith('#/drivers')) return await driversView(h.split('/')[2])
     seasonView()
   } catch (err) {
     app.innerHTML = `<div class="empty">${esc(err.message)}</div>`
@@ -53,9 +62,9 @@ function seasonView() {
   const e = row('ensemble'), v1 = row('v1'), base = row('persist10'), n = season.perRace.length, fin = season.finish
   app.innerHTML = `
   <section class="hero">
-    <div><h3>${season.year} season · ${season.races.length} races</h3>
-      <h1>Every 2025 race, forecast before the model saw it.</h1>
-      <p class="lead">A neural network that watches all 20 cars at once, trained on 2022–24 and then walked through ${season.year} one race at a time. Open any race, scrub to any lap, and see who it thinks will win, where each car will be in ten laps, and when to pit.</p>
+    <div>${yearTabs('season')}<h3>${season.year} season · ${season.races.length} races</h3>
+      <h1>${season.crossFitted ? `Every ${season.year} race, forecast by a model that never saw it.` : `Every ${season.year} race, forecast before the model saw it.`}</h1>
+      <p class="lead">A neural network that watches all ${season.cars} cars at once, ${season.crossFitted ? `trained here on other ${season.year} races, because this is the first season in the data` : `trained on ${span([seasons[0].year, season.year - 1])} and then walked through ${season.year} one race at a time`}. Open any race, scrub to any lap, and see who it thinks will win, where each car will be in ten laps, and when to pit.</p>
     </div>
     <div class="kpis">
       <div class="kpi"><small>Beats v1 in</small><b>${v1.racesWon} of ${n}</b><span>unseen races, on log loss</span></div>
@@ -66,14 +75,18 @@ function seasonView() {
   </section>
   <section class="section"><div class="head"><h2>Races</h2><span class="muted">Open a race, scrub to any lap, click a driver</span></div>
     <div class="cards">${season.races.map(card).join('')}</div>
+    ${season.year === 2021 ? '<p class="note">Belgium is left out: it ran only a few laps behind the safety car, so there is nothing to forecast.</p>' : ''}
+  </section>
+  <section class="section"><div class="head"><h2>All seasons</h2><span class="muted">Position 10 laps ahead · log loss, lower is better</span></div>
+    <div class="panel" style="overflow:auto"><table class="tbl seasons"><tr><th>Season</th><th>Races</th><th>Laps driven</th><th>This engine</th><th>v1</th><th>Nobody moves</th><th>Beats v1 in</th></tr>${[...seasons].reverse().map(s => `<tr><td><a href="#/season/${s.year}">${s.year}</a></td><td>${s.races}</td><td>${s.laps.toLocaleString('en')}</td><td class="win">${fmt(s.logLoss, 3)}</td><td>${fmt(s.v1, 3)}</td><td>${fmt(s.still, 3)}</td><td>${s.beatsV1} of ${s.scored}</td></tr>`).join('')}</table></div>
   </section>`
 }
 
 function card(r) {
   const w = r.winner
-  return `<a class="card" href="#/race/${r.slug}">
+  return `<a class="card" href="#/race/${season.year}/${r.slug}">
     <div class="tags">${r.wet ? '<span class="tag wet">WET</span>' : ''}${r.sc ? `<span class="tag sc">SC ${r.sc}</span>` : ''}</div>
-    <div class="rd">R${String(r.round).padStart(2, '0')} · ${esc(r.date)}</div>
+    <div class="rd">R${String(r.round).padStart(2, '0')} · ${new Date(r.date + 'T12:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}</div>
     <div class="nm">${esc(r.name)}</div><div class="loc">${esc(r.location)}, ${esc(r.country)} · ${r.laps} laps</div>
     ${w ? `<div class="win"><i style="background:${esc(w.color)}"></i>${esc(w.name)}<span class="muted">${esc(w.team)}</span></div>` : ''}
   </a>`
@@ -87,15 +100,13 @@ function color(code) { return driver(code)?.color || '#888' }
 async function raceView(slug, code, lap) {
   navOn('season')
   app.innerHTML = '<div class="spin">Loading race…</div>'
-  const race = await getJSON(`data/races/${slug}.json`)
+  const race = await getJSON(`data/${season.year}/races/${slug}.json`)
   view.race = race
   view.slug = slug
-  view.lap = Math.min(lap || Math.max(...Object.keys(race.params).map(Number).filter(k => k <= Math.round(race.totalLaps * 0.4)), 3), race.totalLaps)
+  view.lap = Math.min(lap || Math.max(...Object.keys(race.params).map(Number).filter(k => k <= Math.round(race.totalLaps * 0.4)), 3), race.lastLap)
   view.sel = code || rowsAt(view.lap)[0]?.[0]
-  if (!view.worker) {
-    view.worker = new Worker('js/worker.js', { type: 'module' })
-    view.worker.postMessage({ type: 'behaviour', behaviour: await getJSON('data/behaviour.json') })
-  }
+  view.worker = view.worker || new Worker('js/worker.js', { type: 'module' })
+  view.worker.postMessage({ type: 'behaviour', behaviour: await getJSON(`data/${season.year}/behaviour.json`) })   // learned from other seasons only
   view.worker.postMessage({ type: 'race', race })
   view.chat = []
   view.worker.onmessage = e => {
@@ -104,13 +115,13 @@ async function raceView(slug, code, lap) {
   }
   const winner = race.drivers.find(d => d.finish === 1)
   app.innerHTML = `
-  <div class="racehead"><div><a class="back" href="#/">← Season</a><h1 style="font-size:clamp(28px,3.6vw,44px);margin-top:6px">${esc(race.name)}</h1>
-    <div class="meta">Round ${race.round} · ${esc(race.location)}, ${esc(race.country)} · ${esc(race.date)} · ${race.totalLaps} laps${winner ? `<span class="spoiler"> · Won by ${esc(winner.name)}</span>` : ''}</div></div>
+  <div class="racehead"><div><a class="back" href="#/season/${season.year}">← ${season.year} season</a><h1 style="font-size:clamp(28px,3.6vw,44px);margin-top:6px">${esc(race.name)}</h1>
+    <div class="meta">Round ${race.round} · ${esc(race.location)}, ${esc(race.country)} · ${esc(race.date)} · ${race.totalLaps} laps${race.lastLap < race.totalLaps - 2 ? `<span class="spoiler">, cut short after ${race.lastLap}</span>` : ''}${winner ? `<span class="spoiler"> · Won by ${esc(winner.name)}</span>` : ''}</div></div>
   </div>
   <div class="controls">
     <button class="play" id="play" aria-label="Play replay">${icon('play')}</button>
     <div class="lapno" id="lapno"></div>
-    <input type="range" id="lap" min="1" max="${race.totalLaps}" value="${view.lap}" aria-label="Lap">
+    <input type="range" id="lap" min="1" max="${race.lastLap}" value="${view.lap}" aria-label="Lap">
     <div class="speed" id="speed">${[1, 2, 4].map(s => `<button data-s="${s}" class="${s === view.speed ? 'on' : ''}">${s}×</button>`).join('')}</div>
     <label class="live" title="Hide everything after this lap"><input type="checkbox" id="live" ${view.live ? 'checked' : ''}>Hide the future</label>
     <span id="state"></span><span id="wx"></span>
@@ -157,11 +168,11 @@ function icon(n) {
 }
 
 function play() {
-  if (view.lap >= view.race.totalLaps) setLap(1)
+  if (view.lap >= view.race.lastLap) setLap(1)
   view.playing = true
   $('#play').innerHTML = icon('pause')
   view.timer = setInterval(() => {
-    if (view.lap >= view.race.totalLaps) return stop()
+    if (view.lap >= view.race.lastLap) return stop()
     setLap(view.lap + 1)
   }, 700 / view.speed)
   renderStrat(null, true)
@@ -174,7 +185,7 @@ function stop() {
 
 function setLap(lap, first = false) {
   const race = view.race
-  lap = Math.max(1, Math.min(race.totalLaps, lap))
+  lap = Math.max(1, Math.min(race.lastLap, lap))
   view.lap = lap
   $('#lap').value = lap
   $('#lapno').textContent = `Lap ${lap} / ${race.totalLaps}`
@@ -183,7 +194,7 @@ function setLap(lap, first = false) {
   const w = race.weather.find(x => x.lap === lap)
   $('#wx').innerHTML = w ? `<span class="chip ${w.rain ? 'rain' : ''}">${w.rain ? 'Rain · ' : ''}Track ${fmt(w.track, 0)}° · Air ${fmt(w.air, 0)}°</span>` : ''
   if (!rowsAt(lap).some(r => r[0] === view.sel)) view.sel = view.sel || rowsAt(lap)[0]?.[0]
-  history.replaceState(null, '', `#/race/${view.slug}/${view.sel}/${lap}`)
+  history.replaceState(null, '', `#/race/${season.year}/${view.slug}/${view.sel}/${lap}`)
   if (view.live) drawStatic()
   renderTower(); drawCursor(); renderForecast(); renderChips()
   if (!view.playing) requestAdvice(first)
@@ -191,7 +202,7 @@ function setLap(lap, first = false) {
 
 function select(code) {
   view.sel = code
-  history.replaceState(null, '', `#/race/${view.slug}/${code}/${view.lap}`)
+  history.replaceState(null, '', `#/race/${season.year}/${view.slug}/${code}/${view.lap}`)
   renderTower(); drawStatic(); drawCursor(); renderForecast(); renderChips(); requestAdvice()
 }
 
@@ -209,7 +220,7 @@ function renderTower() {
 
 /* charts */
 const W = 900
-const limit = () => view.live ? view.lap : view.race.totalLaps      // last lap the page may show
+const limit = () => view.live ? view.lap : view.race.lastLap      // last lap the page may show
 function shade(x, y0, h) {
   const race = view.race, parts = []
   for (let l = 1; l <= limit(); l++) {
@@ -415,7 +426,7 @@ function renderAdvice(res) {
   <table class="opts"><tr><th>Plan from here</th><th style="text-align:right">Exp.</th><th style="text-align:right">Gain</th><th>Finish spread</th></tr>
   ${res.options.slice(0, 7).map((o, i) => `<tr class="${i === 0 ? 'best' : ''}"><td>${esc(o.label)}</td><td class="n">P${fmt(o.expected)}</td><td class="n">${pct(o.pGain)}</td><td><div class="dist">${o.dist.map((v, j) => `<i style="height:${Math.max(1, v / Math.max(...o.dist) * 22)}px;${j + 1 === res.now ? 'background:#fff' : ''}"></i>`).join('')}</div></td></tr>`).join('')}
   </table>
-  <p class="note">${res.options.length} shortlisted plans × 300 simulated races each, with safety cars, weather drift and lap-time noise. Rivals pit and pass the way teams did in 2022–24. Retirements are not simulated. Pace, degradation and pit loss use only laps finished when this driver completed lap ${res.lap}.</p>`
+  <p class="note">${res.options.length} shortlisted plans × 300 simulated races each, with safety cars, weather drift and lap-time noise. Rivals pit and pass the way teams did in ${span(season.learnedFrom)}. Retirements are not simulated. Pace, degradation and pit loss use only laps finished when this driver completed lap ${res.lap}.</p>`
 }
 
 /* ---------------- drivers ---------------- */
@@ -433,7 +444,7 @@ async function driversView(code) {
   const groups = names.map((n, g) => { const k = list.filter(z => group(z) === g); return k.length ? `<h4>${n}</h4>${k.map(line).join('')}` : '' }).join('')
 
   app.innerHTML = `<section class="hero" style="grid-template-columns:1fr;padding-bottom:10px"><div><h3>After the ${season.year} season</h3><h1>Driver or car?</h1>
-    <p class="lead">Team mates drive the same car, so the gap between them says something about the driver. This page estimates how much pace each driver adds, from 2022 to ${season.year}. Pick a driver to see the evidence.</p></div></section>
+    <p class="lead">Team mates drive the same car, so the gap between them says something about the driver. This page estimates how much pace each driver adds, from ${seasons[0].year} to ${season.year}. Pick a driver to see the evidence.</p></div></section>
   <section class="section two drivers">
     <div class="panel"><h3>Pace the driver adds</h3>${groups}
       <p class="note">The dot is the best estimate and the bar is the 90% range. If two bars overlap a lot, the order between them means little. 0.1% is about 0.09s on a 90 second lap.</p></div>
@@ -441,7 +452,7 @@ async function driversView(code) {
   </section>
   <section class="section"><div class="head"><h2>Driver and car together</h2><span class="muted">Up is a faster driver, right is a faster car</span></div><div class="panel chart">${driverMap(list, me)}</div></section>
   <section class="section prose"><h2>What this can and can't say</h2>
-    <p>It covers qualifying and race pace since 2022 only. Titles and seasons before that are not in the data. It does not measure overtaking, starts, tyre management, wet-weather skill or experience.</p>
+    <p>It covers qualifying and race pace since ${seasons[0].year} only. Titles and seasons before that are not in the data. It does not measure overtaking, starts, tyre management, wet-weather skill or experience.</p>
     <p>Everything is relative. A driver who loses to a very quick team mate is marked down less than one who loses to a slow one, but the link between teams depends on drivers who have switched, so comparing across teams is less certain than comparing team mates.</p>
     <p>The filter treats driver pace as nearly constant, so it reacts slowly when someone improves, declines or needs time to adapt to a new car.</p></section>`
   if (code && innerWidth < 900) $('#why').scrollIntoView({ block: 'start' })
@@ -504,20 +515,20 @@ async function typesView() {
   const x = v => P + (v - Math.min(...xs)) / (Math.max(...xs) - Math.min(...xs)) * (W - 2 * P - 40), y = v => H - 40 - (v - Math.min(...ys)) / (Math.max(...ys) - Math.min(...ys)) * (H - 80)
   const left = d => ds.some(o => o !== d && x(o.xy[0]) > x(d.xy[0]) && x(o.xy[0]) - x(d.xy[0]) < 62 && Math.abs(y(o.xy[1]) - y(d.xy[1])) < 17)   // label would hit a neighbour
   const f = data.fit
-  app.innerHTML = `<section class="hero" style="grid-template-columns:1fr;padding-bottom:10px"><div><h3>K-means on 92 races</h3><h1>Four types of driver</h1>
+  app.innerHTML = `<section class="hero" style="grid-template-columns:1fr;padding-bottom:10px"><div><h3>K-means on ${data.races} races</h3><h1>Four types of driver</h1>
     <p class="lead">Six skills, measured so the car matters as little as possible. The computer then sorted the grid into groups without being told who anyone is. One driver got a group to himself.</p></div></section>
   <section class="section two types">
-    <div class="panel" style="overflow:auto"><h3>Rank out of 20 on each skill</h3><table class="heat"><thead><tr><th></th>${used.map(k => `<th title="${esc(k.how)}">${esc(k.name)}</th>`).join('')}</tr></thead>${table}</table>
-      <p class="note">Green is better than average, red is worse. A dash means too few laps to judge.</p></div>
+    <div class="panel" style="overflow:auto"><h3>Rank out of ${ds.length} on each skill</h3><table class="heat"><thead><tr><th></th>${used.map(k => `<th title="${esc(k.how)}">${esc(k.name)}</th>`).join('')}</tr></thead>${table}</table>
+      <p class="note">Green is better than average, red is worse. A dash means too few laps to judge. Drivers with fewer than eight Grands Prix are left out.</p></div>
     <div><div class="panel"><h3>Hidden strengths</h3>${special.map(h => `<div class="hid"><b>${esc(lastName(h.d))}</b><span>${nth(h.n)} ${h.k.key === 'rain' ? 'in the <em>rain</em>' : `at <em>${esc(h.k.name.toLowerCase())}</em>`}, about ${nth(Math.round(h.usual))} at everything else</span></div>`).join('')}
       <p class="note">Rain rests on only ${data.wetRaces} wet races, so read it as a hint.</p></div>
     <div class="panel chart" style="margin-top:14px"><h3>Map of the grid</h3><svg viewBox="0 0 ${W} ${H}">${ds.map(d => `<a href="#/cards/${d.code}"><circle cx="${x(d.xy[0])}" cy="${y(d.xy[1])}" r="9" fill="${GROUP_COLOR[d.group]}"/><text x="${x(d.xy[0]) + (left(d) ? -14 : 14)}" y="${y(d.xy[1]) + 6}" ${left(d) ? 'text-anchor="end"' : ''} style="fill:var(--text);font-size:17px">${d.code}</text></a>`).join('')}</svg>
       <p class="note">Close together means similar across all six skills. Colours are the four groups.</p></div></div>
   </section>
   <section class="section two"><div class="panel"><h3>Which skills are real?</h3><table class="tbl"><tr><th>Skill</th><th>Repeats?</th></tr>${data.skills.map(k => `<tr><td>${esc(k.name)} <span class="muted">${esc(k.how)}</span></td><td class="${k.used ? 'win' : 'muted'}">${fmt(k.repeat, 2)}</td></tr>`).join('')}</table>
-    <p class="note">Split the races in half at random and rank drivers in each half. 1 means the two halves agree perfectly, 0 means the skill is luck. The six in green were used. Being <em>extra</em> good in the rain compared with your own dry pace scored about zero, so “rain specialist” is not something four seasons of data can prove. Being fast in the rain does repeat.</p></div>
+    <p class="note">Split the races in half at random and rank drivers in each half. 1 means the two halves agree perfectly, 0 means the skill is luck. The six in green were used. Being <em>extra</em> good in the rain compared with your own dry pace scored about zero when tested on 2022–25, so “rain specialist” is not something this data can prove. Being fast in the rain does repeat.</p></div>
     <div class="panel"><h3>How solid are the groups?</h3><p>Reasonable, not perfect. Drivers in the same group stay together in ${pct(f.together)} of reruns on resampled races. Drivers in different groups end up together in ${pct(f.apart)}.</p>
-    <p style="margin-top:10px">Shuffling the skills between drivers gives groups this clean about ${Math.max(1, Math.round(f.p * 100))} times in 100. Two groups would separate slightly better than four, but four says more. The group names are ours, not the algorithm's.</p></div></section>`
+    <p style="margin-top:10px">Shuffling the skills between drivers gives groups this clean about ${Math.max(1, Math.round(f.p * 100))} times in 100. Four groups separate more cleanly than two, three, five or six. The group names are ours, not the algorithm's.</p></div></section>`
 }
 
 /* ---------------- collection cards ---------------- */
@@ -530,7 +541,7 @@ async function cardsView(code) {
     return `<div class="tc" id="card-${d.code}" data-group="${d.group}" style="--c:${esc(d.color)}"><div class="tcin">
       <div class="face front"><div class="tctop"><span>${esc(d.team)}</span><span>${d.code}</span></div><div class="cnum" aria-hidden="true">${esc(d.number)}</div>
         <h2>${esc(d.name)}</h2><div class="kind">${esc(g.name)}</div>
-        <div class="bars">${used.map(k => { const v = d.skills[k.key]; return `<div><span>${esc(k.name)}</span><i><u style="width:${v ? (21 - v[1]) * 5 : 0}%"></u></i><b>${v ? nth(v[1]) : '–'}</b></div>` }).join('')}</div>
+        <div class="bars">${used.map(k => { const v = d.skills[k.key]; return `<div><span>${esc(k.name)}</span><i><u style="width:${v ? (data.drivers.length + 1 - v[1]) / data.drivers.length * 100 : 0}%"></u></i><b>${v ? nth(v[1]) : '–'}</b></div>` }).join('')}</div>
         <div class="stats">${stat(c.starts, 'starts')}${stat(c.wins, 'wins')}${stat(c.podiums, 'podiums')}${stat(c.lapsLed.toLocaleString('en'), 'laps led')}</div></div>
       <div class="face back"><div class="tctop"><span>${esc(d.name)}</span><span>#${esc(d.number)}</span></div>
         <div class="facts">${d.facts.map(f => `<div><b>${esc(f.title)}</b><p>${esc(f.text)}</p></div>`).join('')}</div>
@@ -538,11 +549,11 @@ async function cardsView(code) {
       </div><button class="flip" aria-pressed="false" aria-label="Flip ${esc(d.name)}'s card"></button></div>`
   }
   const order = [...data.drivers].sort((a, b) => a.group - b.group || b.xy[0] - a.xy[0])
-  app.innerHTML = `<section class="hero" style="grid-template-columns:1fr;padding-bottom:10px"><div><h3>2025 grid · Grands Prix since 2022</h3><h1>Collect the grid</h1>
+  app.innerHTML = `<section class="hero" style="grid-template-columns:1fr;padding-bottom:10px"><div><h3>${data.year} grid · Grands Prix since ${data.since}</h3><h1>Collect the grid</h1>
     <p class="lead">Tap a card to flip it. The facts on the back are worked out from every lap in this engine and the odds its own models gave.</p></div></section>
-  <section class="section"><div class="chips tabs"><button data-g="" class="on">All 20</button>${data.groups.map((g, i) => `<button data-g="${i}">${esc(g.name)}</button>`).join('')}<button id="flipall">Flip all</button></div>
+  <section class="section"><div class="chips tabs"><button data-g="" class="on">All ${data.drivers.length}</button>${data.groups.map((g, i) => `<button data-g="${i}">${esc(g.name)}</button>`).join('')}<button id="flipall">Flip all</button></div>
     <div class="deck">${order.map(card).join('')}</div>
-    <p class="note">Skill ranks are out of the 20 drivers. Sprints are not counted. An overtake here is a place gained on track under green between lap 4 and the flag, with no pit stop or car trouble involved. “Against the odds” covers 2025 only, using forecasts made before the model had seen that race.</p></section>`
+    <p class="note">Skill ranks are out of the ${data.drivers.length} drivers. Sprints are not counted. Drivers with fewer than eight Grands Prix are left out. An overtake here is a place gained on track under green between lap 4 and the flag, with no pit stop or car trouble involved. “Against the odds” covers ${data.oddsSince} onward, using forecasts made before the model had seen that race.</p></section>`
   const flip = (el, on = !el.classList.contains('flipped')) => {
     el.classList.toggle('flipped', on); el.querySelector('.flip').setAttribute('aria-pressed', on)
     el.querySelector('.front').setAttribute('aria-hidden', on); el.querySelector('.back').setAttribute('aria-hidden', !on)
@@ -562,16 +573,16 @@ async function modelView() {
   navOn('model')
   const b = [...season.board].sort((x, y) => x.logLoss - y.logLoss), worst = Math.max(...b.map(x => x.logLoss)), v1 = row('v1'), n = season.perRace.length
   let bt = null
-  try { bt = await getJSON('data/backtest.json') } catch { }
+  try { bt = await getJSON(`data/${season.year}/backtest.json`) } catch { }
   const rel = season.reliability, S = 300, m = 34, q = v => m + v * (S - m - 24), qy = v => S - m - v * (S - m - 24)
   const beh = season.behaviour, circuits = Object.entries(season.passCircuits).sort((x, y) => x[1] - y[1])
   const best = k => Math.min(...['ensemble', 'v1', 'persist10'].map(z => k[z].logLoss))
-  app.innerHTML = `<section class="hero" style="grid-template-columns:1fr"><div><h3>Model and results</h3><h1>${v1.racesWon} of ${n}.</h1>
-  <p class="lead">That is how many unseen ${season.year} races the new engine forecast better than v1. Every forecasting choice was made on 2024. ${season.year} was only used to keep score.</p></div></section>
+  app.innerHTML = `<section class="hero" style="grid-template-columns:1fr"><div>${yearTabs('model')}<h3>Model and results</h3><h1>${v1.racesWon} of ${n}.</h1>
+  <p class="lead">That is how many unseen ${season.year} races the new engine forecast better than v1. ${season.crossFitted ? `This is the first season in the data, so each race was forecast by models trained on other ${season.year} races.` : `Training used only races that came earlier. The ensemble weights come from ${season.weightsFrom}.`}</p></div></section>
 
   <section class="section"><div class="head"><h2>Leaderboard</h2><span class="muted">Position 10 laps ahead · same rows for every model · lower is better</span></div>
   <div class="panel">${b.map(x => `<div class="lead-row ${x.key === 'ensemble' ? 'on' : ''}"><div><b>${esc(x.name)}</b><small>${esc(x.note)}</small></div><div class="track"><i style="width:${x.logLoss / worst * 100}%"></i></div><span class="num">${fmt(x.logLoss, 3)}</span><span class="num muted">${pct(x.accuracy)} exact</span></div>`).join('')}
-  <p class="note">Log loss punishes confident wrong answers. v1 loses to assuming nobody moves. Few races is a big part of why: limited to the same 2025 races, even boosting with the new inputs only matches it. The ensemble's lead over v1 is ${fmt(v1.gap[0], 2)} to ${fmt(v1.gap[1], 2)} (95% interval, resampling races).</p></div></section>
+  <p class="note">Log loss punishes confident wrong answers. v1 loses to assuming nobody moves. Few races is a big part of why: limited to the same ${season.year} races, boosting with the new inputs scores ${fmt(row('gbmseason').logLoss, 3)}. The ensemble's lead over v1 is ${fmt(v1.gap[0], 2)} to ${fmt(v1.gap[1], 2)} (95% interval, resampling races).</p></div></section>
 
   <section class="section two"><div class="panel chart"><h3>When it says 70%, is it 70%?</h3><svg viewBox="0 0 ${S} ${S}" style="max-width:420px">
     <line x1="${q(0)}" y1="${qy(0)}" x2="${q(1)}" y2="${qy(1)}" stroke="var(--line2)" stroke-dasharray="4 4"/>
@@ -582,13 +593,13 @@ async function modelView() {
 
   ${bt ? backtestBlock(bt) : ''}
 
-  <section class="section two"><div class="panel"><h3>Hardest and easiest places to pass</h3><table class="tbl"><tr><th>Learned from 2022–24</th><th>Odds of a pass</th></tr>${[...circuits.slice(0, 5), ...circuits.slice(-5)].map(([c, v]) => `<tr><td>${esc(c)}</td><td>× ${fmt(Math.exp(v), 2)}</td></tr>`).join('')}</table><p class="note">Against an average circuit, for the same pace and gap. On ${season.year} races the pass model scores AUC ${fmt(beh.pass.auc, 2)} and the pit-stop model ${fmt(beh.pit.auc, 2)} (0.5 is guessing, 1 is perfect).</p></div>
+  <section class="section two"><div class="panel"><h3>Hardest and easiest places to pass</h3><table class="tbl"><tr><th>Learned from ${span(season.learnedFrom)}</th><th>Odds of a pass</th></tr>${[...circuits.slice(0, 5), ...circuits.slice(-5)].map(([c, v]) => `<tr><td>${esc(c)}</td><td>× ${fmt(Math.exp(v), 2)}</td></tr>`).join('')}</table><p class="note">Against an average circuit, for the same pace and gap. On ${season.year} races the pass model scores AUC ${fmt(beh.pass.auc, 2)} and the pit-stop model ${fmt(beh.pit.auc, 2)} (0.5 is guessing, 1 is perfect).</p></div>
   <div class="panel" style="overflow:auto;max-height:520px"><h3>Race by race</h3><table class="tbl"><tr><th>Race</th><th>New</th><th>v1</th><th>Nobody moves</th></tr>${season.perRace.map(k => `<tr><td>${esc(k.race)}</td>${['ensemble', 'v1', 'persist10'].map(z => `<td class="${k[z].logLoss === best(k) ? 'win' : ''}">${fmt(k[z].logLoss, 3)}</td>`).join('')}</tr>`).join('')}</table></div></section>
 
   <section class="section prose">
   <h2>How it works</h2>
-  <p><b>RaceNet</b> gives each car a memory of its own race (a GRU), then lets the 20 cars look at each other on every lap (self-attention). It learns three things together: position in 10 laps, final result, and whether a stop is coming. After each race it trains briefly on what just happened, then forecasts the next one.</p>
-  <p><b>Gradient boosting</b> reads the same inputs in a different way. The two are combined with weights chosen on 2024. A Sinkhorn step then makes the finish table consistent, so no place is given to two cars.</p>
+  <p><b>RaceNet</b> gives each car a memory of its own race (a GRU), then lets all the cars look at each other on every lap (self-attention). It learns three things together: position in 10 laps, final result, and whether a stop is coming. After each race it trains briefly on what just happened, then forecasts the next one.</p>
+  <p><b>Gradient boosting</b> reads the same inputs in a different way. The two are combined with weights chosen on the season before. A Sinkhorn step then makes the finish table consistent, so no place is given to two cars.</p>
   <p><b>The pace model</b> is refitted every lap on that race's clean laps, so tyre wear, fuel and pit loss are live estimates.</p>
   <p><b>The Pitlane Strategist</b> plays out the rest of the race hundreds of times for each plan, with safety cars, noise, and rivals who stop and pass as real teams did.</p>
   <p><b>The pit wall assistant</b> is not a chatbot. It works out what you asked, runs those simulations and reports the numbers. It is handed a frozen copy of the race holding only what was timed before your driver crossed the line, so it cannot see ahead. An automated test scrambles everything after that moment and checks that no answer changes.</p>
@@ -605,7 +616,7 @@ function backtestBlock(bt) {
   ${td('right', `Agreed with the team (always saying “stay out” gets ${pct(a.alwaysStay)})`)}${td('caught', 'When the team stopped, it said stop')}${td('quiet', 'When the team stayed out, it said stay out')}${td('compound', 'Same tyre, when both stopped')}
   <tr><td>Finish-order error, simulating the whole field (lower is better)</td><td>${fmt(bt.field.learned, 2)}</td><td>${fmt(bt.field.fixed, 2)}</td></tr>
   <tr><td>Same, if everyone just held position</td><td>${fmt(bt.field.hold, 2)}</td><td></td></tr></table>
-  <p class="note">Matching the team is not the same as being right: teams have data this engine does not, and they also make mistakes. The tyre wear shape was picked with half of these races, so this is not a fully blind test.</p></div></section>`
+  <p class="note">Matching the team is not the same as being right: teams have data this engine does not, and they also make mistakes. ${season.year === 2025 ? 'The tyre wear shape was picked with half of these races, so this is not a fully blind test.' : ''}</p></div></section>`
 }
 
 route()

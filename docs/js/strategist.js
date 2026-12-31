@@ -5,7 +5,7 @@
 export const DRY = ['SOFT', 'MEDIUM', 'HARD']
 export const WET = ['INTERMEDIATE', 'WET']
 
-// Behaviour learned from 2022-24 (src/v2/behaviour.py): when teams stop, what they
+// Behaviour learned from earlier seasons (src/v2/behaviour.py): when teams stop, what they
 // fit, and how likely a pass is at each circuit. Without it the simulator falls back
 // to fixed rules, which is also how the backtest measures what learning adds.
 let B = null
@@ -70,7 +70,7 @@ export function paramsAt(race, lap) {
   return best === null ? null : race.params[best]
 }
 
-// The same fit with tyre wear steadied by 2022-24 (src/v2/tyres.py). Used for planning ahead.
+// The same fit with tyre wear steadied by earlier seasons (src/v2/tyres.py). Used for planning ahead.
 export function planParams(race, lap) {
   const p = paramsAt(race, lap)
   return p && p.plan ? { ...p, ...p.plan, live: p } : p
