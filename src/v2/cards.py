@@ -1,5 +1,5 @@
 """
-Driver cards: career numbers since 2022, eight measured skills, a k-means group and the facts.
+Driver cards: career numbers since 2021, eight measured skills, a k-means group and the facts.
 
     python -m src.v2.cards      # writes docs/data/cards.json
 """
@@ -13,16 +13,17 @@ from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score
 
 from src.v2 import behaviour, build, facts, skills
-from src.v2.prepare import CACHE
-from src.v2.walk import OUT as WALK
+from src.v2.prepare import CACHE, SEASONS
+from src.v2.walk import load_walk
 
 K, MIN_REPEAT = 4, 0.30
+MIN_STARTS = 8      # fewer races than this say too little about a driver
 # Named by reading the group averages in GROUPS order: sorted by how far above average the group is.
 GROUPS = [
     ("One of one", "Far ahead on pace, qualifying, rain, starts and overtaking. Tyre care is the exception."),
-    ("Front-runners", "Above average at all six skills, and strongest at overtaking."),
-    ("Tyre savers", "Short on outright pace, but they look after tyres better than any other group."),
-    ("Losing ground on Sunday", "Closer to average on pace, but they give places away at the start, in battle and on worn tyres."),
+    ("All-rounders", "Above average as a group at all six skills, and the best at looking after tyres."),
+    ("Slow Saturdays", "The weakest group in qualifying, but quick off the line."),
+    ("Lost at the lights", "They hold their own in qualifying, then lose places at the start and find it hard to pass."),
 ]
 
 
@@ -66,7 +67,7 @@ def cluster(items, S, cols, grid, draws=60, seed=3):
     xy = U[:, :2] * s[:2]
     if xy[grid.index("VER"), 0] < 0: xy[:, 0] *= -1
     order = sorted(range(K), key=lambda g: -Z[lab == g].mean().mean())
-    order = [order[0], order[1], *sorted(order[2:], key=lambda g: -Z[lab == g]["tyres"].mean())]
+    order = [order[0], order[1], *sorted(order[2:], key=lambda g: -Z[lab == g]["starts"].mean())]
     rank = {g: i for i, g in enumerate(order)}
     return {"group": {d: rank[l] for d, l in zip(grid, lab)}, "xy": {d: [float(v) for v in p] for d, p in zip(grid, xy)},
             "silhouette": float(sil), "null": float(np.mean(null)), "p": float((1 + np.sum(np.array(null) >= sil)) / (len(null) + 1)),
@@ -89,8 +90,10 @@ def main():
     cache = pickle.load(CACHE.open("rb"))
     races = cache["races"]
     last = races[-1]["drivers"]
+    ran = pd.concat([q["drivers"] for q in races])["Driver"].value_counts()
+    last = last[last["Driver"].map(ran) >= MIN_STARTS]
     grid = list(last["Driver"])
-    model = behaviour.PassModel().fit(races)     # looks back over all four seasons, so it may use them all
+    model = behaviour.PassModel().fit(races)     # looks back over all six seasons, so it may use them all
     items = skills.collect(races, model)
     S = pd.DataFrame(skills.score(items))
     repeat = repeatability(items, grid)
@@ -99,9 +102,10 @@ def main():
     assert all(repeat[c] > MIN_REPEAT for c in cols), "a clustering skill no longer repeats"
     groups = cluster(items, S, cols, grid)
 
-    pub, _ = build.publish(races, pickle.load(WALK.open("rb")))
-    this = [q for q in races if q["event"]["year"] == build.YEAR]
-    odds = {(q["event"]["year"], q["event"]["round"]): (q["data"], b["finish"]) for q, b in zip(this, pub)}
+    walk, odds = load_walk(), {}
+    for year in SEASONS[1:]:     # only seasons forecast race by race, each race before it was seen
+        pub, _ = build.publish(races, walk, year)
+        odds |= {build.key(q): (q["data"], b["finish"]) for q, b in zip(build.season_of(races, year), pub)}
     D = facts.gather(races, items, odds, grid)
     names = {d: n for q in races for d, n in zip(q["drivers"]["Driver"], q["drivers"]["Name"])}
     written = facts.write(D, names)
@@ -119,7 +123,7 @@ def main():
                         "skills": {k: None if pd.isna(raw.loc[d.Driver, k]) else [float(Z.loc[d.Driver, k]), int(ranks[k])] for k in skills.SKILLS}})
     out = {"skills": [{"key": k, "name": n, "how": h, "repeat": repeat[k], "used": k in cols} for k, (n, h) in skills.SKILLS.items()],
            "groups": [{"name": n, "about": a} for n, a in GROUPS], "fit": {k: v for k, v in groups.items() if k not in ("group", "xy")},
-           "wetRaces": sum(len(o["wet"]) > 8 for o in items), "drivers": drivers}
+           "races": len(races), "since": SEASONS[0], "year": SEASONS[-1], "oddsSince": SEASONS[1], "wetRaces": sum(len(o["wet"]) > 8 for o in items), "drivers": drivers}
     (build.OUT / "cards.json").write_text(json.dumps(build.clean(out), separators=(",", ":"), allow_nan=False))
     print({k: v for k, v in groups.items() if k != "xy"})
     for x in drivers:

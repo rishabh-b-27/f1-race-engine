@@ -114,11 +114,11 @@ def test_sinkhorn_gives_each_place_to_one_car():
     assert np.allclose(out.sum(1), 1) and (out[:, :20].sum(0) < 1.02).all()
 
 
-@pytest.mark.skipif(not (ROOT / "docs/data/behaviour.json").exists(), reason="needs built data")
+@pytest.mark.skipif(not (ROOT / "docs/data/2026/behaviour.json").exists(), reason="needs built data")
 def test_browser_and_python_models_agree():
-    b = json.loads((ROOT / "docs/data/behaviour.json").read_text())
+    b = json.loads((ROOT / "docs/data/2026/behaviour.json").read_text())
     js = """import fs from 'node:fs'; import * as s from './docs/js/strategist.js'
-    s.setBehaviour(JSON.parse(fs.readFileSync('docs/data/behaviour.json')))
+    s.setBehaviour(JSON.parse(fs.readFileSync('docs/data/2026/behaviour.json')))
     console.log(JSON.stringify([s.pitChance({age: 17, compound: 'HARD', stops: 1}, 41, 57, 1, 0, 1, 0.6, 0.1), s.passChance('monaco', 0.8, 0.7)]))"""
     got = json.loads(subprocess.run(["node", "--input-type=module", "-e", js], cwd=ROOT, capture_output=True, text=True, check=True).stdout)
     one = lambda v: np.array([v], float)

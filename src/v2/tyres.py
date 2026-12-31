@@ -5,7 +5,7 @@ The live pace model fits wear from one race. Tyres that few cars have run get we
 rates close to noise, sometimes negative, which would mean a tyre gets faster with age.
 Plans that run such a tyre for 25 laps then look far better than they are.
 
-This learns typical wear from every dry 2022-24 race at once. Comparing cars on the same
+This learns typical wear from every dry race of earlier seasons at once. Comparing cars on the same
 lap of the same race removes fuel burn and track evolution, and a driver effect per race
 removes car speed, so what is left is tyre type and age. The live fit then moves the
 typical value in proportion to how many laps that tyre has done in this race.

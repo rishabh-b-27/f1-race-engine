@@ -8,6 +8,7 @@ Run scripts/fetch_data.sh once to download the archive.
 """
 
 import json
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 
@@ -57,6 +58,10 @@ def _names():
     return {d["id"]: d["name"] for d in _people()}
 
 
+# The timing feed renames some places between seasons.
+SAME_PLACE = {"Monte Carlo": "Monaco", "Miami Gardens": "Miami", "Marina Bay": "Singapore"}
+
+
 @lru_cache(None)
 def race_calendar(year):
     """Races of a season in order, matched between the two sources by date."""
@@ -76,10 +81,21 @@ def race_calendar(year):
         folder = by_date[folder]
         c = json.loads((folder / "corners.json").read_text())
         races.append({"year": year, "round": int(r["round"]), "name": folder.parent.name,
-                      "country": c["CountryName"], "location": c["Location"], "circuit": r["circuitId"],
+                      "country": c["CountryName"], "location": SAME_PLACE.get(c["Location"], c["Location"]), "circuit": r["circuitId"],
                       "date": r["date"], "laps": int(r["laps"]), "scheduled": int(r.get("scheduledLaps") or r["laps"]),
                       "folder": str(folder), "f1db": str(p.parent)})
     return races
+
+
+@lru_cache(None)
+def _colours(year):
+    """Each team's usual colour that season, for the races where the feed left it out."""
+    seen = {}
+    for p in (ARCHIVE / str(year)).glob("*/Race/drivers.json"):
+        for d in json.loads(p.read_text())["drivers"]:
+            if d.get("tc"):
+                seen.setdefault(d["team"], Counter())[d["tc"]] += 1
+    return {t: c.most_common(1)[0][0] for t, c in seen.items()}
 
 
 def _results(race):
@@ -97,7 +113,7 @@ def _results(race):
         if status is None:
             status = "Finished" if laps == race["laps"] else "Lapped"
         rows.append({"Abbreviation": d["driver"], "DriverNumber": r["driverNumber"], "FullName": _names()[r["driverId"]],
-                     "TeamName": d["team"], "TeamColor": d.get("tc", "888888"),
+                     "TeamName": d["team"], "TeamColor": d.get("tc") or _colours(race["year"]).get(d["team"], "888888"),
                      "GridPosition": pd.to_numeric(r["gridPosition"], errors="coerce"),
                      "Position": pd.to_numeric(pos, errors="coerce"), "ClassifiedPosition": pos,
                      "Status": status, "Points": float(r["points"] or 0)})

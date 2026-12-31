@@ -13,8 +13,8 @@ from src.v2 import circuit, forecast, frame as framing, pace_model, ratings
 from src.v2.load import load_race, qualifying, race_calendar
 
 CACHE = Path(__file__).resolve().parents[2] / "data" / "processed" / "races.pkl"
-SEASONS = (2022, 2023, 2024, 2025)
-TUNE_SEASONS = (2022, 2023)  # rating noise levels are fitted here only
+SEASONS = (2021, 2022, 2023, 2024, 2025, 2026)
+MIN_LAPS = 12   # Belgium 2021 ran three laps behind the safety car: nothing to forecast
 
 
 def race_pace(params, frame):
@@ -37,7 +37,12 @@ def main():
             print(year, event["name"], flush=True)
             session = load_race(event)
             table, weather = framing.build_frame(session)
+            if table["LapNumber"].max() < MIN_LAPS:
+                print("  skipped: too short to forecast")
+                continue
             drivers = framing.driver_table(session)
+            # The feed keeps a blank lap for cars that never took the start.
+            table = table[table["Driver"].isin(drivers.loc[drivers["Status"] != "Did not start", "Driver"])].reset_index(drop=True)
             params = pace_model.checkpoints(table, prior)
             races.append({"event": event, "frame": table, "weather": weather, "drivers": drivers, "params": params,
                           "hazard": circuit.season_hazard(history), "quali": qualifying(event)})
@@ -48,8 +53,7 @@ def main():
 
     weekends = [{"season": r["event"]["year"], "entries": dict(zip(r["drivers"]["Driver"], r["drivers"]["Team"])),
                  "quali": r["quali"], "race": race_pace(r["params"], r["frame"])} for r in races]
-    theta = ratings.fit_noise([w for w in weekends if w["season"] in TUNE_SEASONS] or weekends)
-    before, filt = ratings.run(weekends, theta)
+    before, theta = ratings.season_by_season(weekends)
     for r, belief in zip(races, before):
         r["rating"] = belief
         feat = forecast.features(r["frame"], r["drivers"], r["params"], belief, r["quali"], r["event"])

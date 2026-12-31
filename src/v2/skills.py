@@ -1,5 +1,5 @@
 """
-Eight driver skills measured from 2022-25 lap data, then grouped with k-means.
+Eight driver skills measured from 2021-26 lap data, then grouped with k-means.
 
 Cars differ far more than drivers, so nearly every skill is measured in a way that cancels
 the car: against the team mate in the same race, or against what a model expected given

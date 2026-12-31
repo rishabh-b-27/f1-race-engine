@@ -3,7 +3,7 @@ Forecast targets, features and the gradient-boosted forecaster.
 
 Targets, per driver-lap:
   PositionTarget10  class 10 laps ahead, as in v1: P1..P8, 9 = P9+, 10 = DNF
-  FinishTarget      final result: 1..20 = finishing place, 21 = did not finish
+  FinishTarget      final result: 1..19 = finishing place, 20 = P20 or lower, 21 = did not finish
   PitSoon           the driver stops within the next three laps
 """
 
@@ -16,9 +16,10 @@ from src.features.target import add_position_target
 HORIZON = 10
 CLASSES = list(range(1, 11))
 FINISH_CLASSES = 21
+PLACES = FINISH_CLASSES - 1      # the last place class also holds P21 and P22 in a 22-car field
 STATES = ("GREEN", "YELLOW", "SC", "VSC", "RED")
 COMPOUND_COLS = ("SOFT", "MEDIUM", "HARD", "INTERMEDIATE", "WET")
-STREET = {"Monaco", "Marina Bay", "Singapore", "Baku", "Jeddah", "Las Vegas", "Miami", "Melbourne"}
+STREET = {"Monaco", "Marina Bay", "Singapore", "Baku", "Jeddah", "Las Vegas", "Miami", "Melbourne", "Madrid"}
 
 FEATURES = [
     # race situation
@@ -112,7 +113,7 @@ def with_target(feat, drivers):
         if d.Status == "Retired":
             result[d.Driver] = FINISH_CLASSES
         else:  # disqualified cars keep the place they held on track
-            result[d.Driver] = d.Finish if pd.notna(d.Finish) else last.get(d.Driver, np.nan)
+            result[d.Driver] = np.minimum(d.Finish if pd.notna(d.Finish) else last.get(d.Driver, np.nan), PLACES)
     out["FinishTarget"] = out["Driver"].map(result)
 
     out = out.sort_values(["Driver", "LapNumber"])
@@ -124,7 +125,7 @@ def with_target(feat, drivers):
 # ---------------------------------------------------------------- gradient boosting
 
 GBM = dict(objective="multiclass", learning_rate=0.04, num_leaves=15, min_child_samples=150,
-           subsample=0.7, subsample_freq=1, colsample_bytree=0.5, reg_lambda=10.0, verbosity=-1, seed=7, num_threads=2)
+           subsample=0.7, subsample_freq=1, colsample_bytree=0.5, reg_lambda=10.0, verbosity=-1, seed=7, num_threads=1)
 ROUNDS = 220
 
 

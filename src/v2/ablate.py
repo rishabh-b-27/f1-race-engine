@@ -1,4 +1,4 @@
-"""Remove one part of RaceNet at a time and score it on 2024 (never 2025)."""
+"""Remove one part of RaceNet at a time and score it on 2024 (never 2025 or 2026)."""
 
 import json
 import pickle

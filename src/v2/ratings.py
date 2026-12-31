@@ -20,7 +20,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 LINEAGE = {"AlphaTauri": "RB team", "RB": "RB team", "Racing Bulls": "RB team",
-           "Alfa Romeo": "Sauber", "Kick Sauber": "Sauber", "Sauber": "Sauber"}
+           "Alfa Romeo Racing": "Sauber", "Alfa Romeo": "Sauber", "Audi": "Sauber", "Kick Sauber": "Sauber", "Sauber": "Sauber"}
 
 # log standard deviations: car drift, winter reset, skill drift, qualifying noise, race noise
 START = np.log([0.10, 0.35, 0.02, 0.35, 0.35])
@@ -102,6 +102,16 @@ def run(weekends, theta=START):
         before.append(f.table(w["entries"]))
         f.observe(w["entries"], w["race"], f.race_r)
     return before, f
+
+
+def season_by_season(weekends):
+    """Beliefs before every race, with each season's noise levels fitted on earlier seasons only."""
+    before, theta = [], START
+    for year in sorted({w["season"] for w in weekends}):
+        past = [w for w in weekends if w["season"] < year]
+        theta = fit_noise(past) if past else START
+        before += run([w for w in weekends if w["season"] <= year], theta)[0][len(past):]
+    return before, theta
 
 
 def fit_noise(weekends):

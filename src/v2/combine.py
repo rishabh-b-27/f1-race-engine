@@ -1,7 +1,7 @@
 """
 From raw forecasts to the published ones.
 
-  pool      weighted product of the two forecasters, weights fitted on 2024
+  pool      weighted product of the two forecasters, weights fitted on the season before
   sinkhorn  a finish table where every place is taken by exactly one car
   conformal sets that contain the true class 90% of the time, with the threshold
             corrected after each race (adaptive conformal inference)
@@ -31,15 +31,17 @@ def fit_pool(races):
     return np.exp(minimize(cost, np.full(k, np.log(1 / k)), method="Nelder-Mead").x)
 
 
-def sinkhorn(p, laps, rounds=12):
-    """p: rows x 21 (20 places + DNF). Within a lap, places 1..n each hold one running car."""
+def sinkhorn(p, laps, rounds=12, entrants=20):
+    """p: rows x 21 (20 places + DNF). Within a lap, places 1..n each hold one running car.
+    The last place class means "P20 or lower", so it has room for every car beyond the 19th."""
+    room = np.r_[np.ones(19), max(1, entrants - 19)]
     out = p.copy()
     for lap in np.unique(laps):
         i = laps == lap
         m = out[i].copy()
         for _ in range(rounds):
             s = m[:, :20].sum(0)
-            m[:, :20] /= np.maximum(s, 1.0)     # no place can hold more than one car
+            m[:, :20] /= np.maximum(s / room, 1.0)     # no place can hold more cars than it has room for
             m /= m.sum(1, keepdims=True)
         out[i] = m
     return out
@@ -52,7 +54,7 @@ def threshold(scores, alpha):
 
 def conformal(calibration, stream):
     """
-    calibration: list of (p, y) from 2024. stream: list of (p, y) for 2025 in order.
+    calibration: list of (p, y) from the season before. stream: list of (p, y) for this season in order.
     Returns one boolean set matrix per race. Race k's threshold uses races before k only.
     """
     scores = [1 - p[np.arange(len(y)), y] for p, y in calibration]

@@ -1,7 +1,7 @@
 """
-Facts that need this engine: each one joins lap data across four seasons, or uses the odds
+Facts that need this engine: each one joins lap data across six seasons, or uses the odds
 from its own models. Every fact is a template filled with computed numbers, and
-carries how the driver ranks among the 2025 grid so the cards can pick the unusual ones.
+carries how the driver ranks among the latest grid so the cards can pick the unusual ones.
 """
 
 import numpy as np
@@ -26,7 +26,7 @@ def _runs(mask):
 
 def gather(races, items, finish_odds, grid):
     """finish_odds: (year, round) -> (data table, finish matrix), only for races forecast unseen."""
-    D = {d: {"near": {}, "beat": {}, "lost": {}, "pos": np.zeros(21), "half": 0, "full": 0, "lead": 0, "leadlost": 0, "laps": 0,
+    D = {d: {"near": {}, "beat": {}, "lost": {}, "pos": np.zeros(23), "half": 0, "full": 0, "lead": 0, "leadlost": 0, "laps": 0,
              "pit": 0.0, "stops": 0, "train": (0,), "metro": (0,), "long": None, "odds": None, "exp": 0.0, "made": 0, "lap1": 0, "scLaps": 0} for d in grid}
     for r, o in zip(races, items):
         f = r["frame"]
@@ -39,7 +39,7 @@ def gather(races, items, finish_odds, grid):
                 continue
             x = D[d]
             pos = g["Position"].to_numpy(int)
-            np.add.at(x["pos"], np.minimum(pos, 20), 1)
+            np.add.at(x["pos"], np.minimum(pos, 22), 1)
             x["laps"] += len(g); x["lead"] += int((pos == 1).sum())
             fin = res["Finish"].get(d)
             if fin != 1:
@@ -95,7 +95,7 @@ def gather(races, items, finish_odds, grid):
         if key in finish_odds:
             t, m = finish_odds[key]
             t = t.reset_index(drop=True)
-            for d, g in t[(t["LapNumber"] >= 3) & (t["FinishTarget"] <= 20)].groupby("Driver"):
+            for d, g in t[(t["LapNumber"] >= 3) & (t["FinishTarget"] < 20)].groupby("Driver"):
                 fin = int(g["FinishTarget"].iat[0])
                 if d in D and fin <= 10:
                     chance = m[g.index, :fin].sum(1)
@@ -132,17 +132,17 @@ def write(D, names, per_card=4):
     add("train", {d: x["train"][0] for d, x in D.items()}, lambda d, v, i: ("Stuck", f"Spent {v} laps in a row within two seconds of {sur(D[d]['train'][1])} at the {D[d]['train'][2]} without getting past." + (" That is the longest wait on the grid." if i == 1 else "")))
     add("metro", {d: x["metro"][0] for d, x in D.items()}, lambda d, v, i: ("Human metronome", f"Set {v} laps in a row that all fit inside three tenths of a second, at the {D[d]['metro'][1]} (laps {D[d]['metro'][2]} to {D[d]['metro'][3]})."))
     half = {d: (x["half"] - x["full"]) / max(x["full"], 40) for d, x in D.items()}
-    txt = lambda d: f"If every Grand Prix since 2022 had stopped at half distance, he would have scored {D[d]['half']} points instead of {D[d]['full']}."
+    txt = lambda d: f"If every Grand Prix since 2021 had stopped at half distance, he would have scored {D[d]['half']} points instead of {D[d]['full']}."
     add("fade", half, lambda d, v, i: ("Better at half time", txt(d)), need=lambda x, v: v > 0.05)
     add("finish", half, lambda d, v, i: ("Second-half driver", txt(d)), low=True, need=lambda x, v: v < -0.05)
     ratio = {d: x["made"] / x["exp"] for d, x in D.items() if x["exp"] > 20}
-    line = lambda d: f"Given his pace and the gaps, the model expected {D[d]['exp']:.0f} overtakes since 2022. He made {D[d]['made']}."
+    line = lambda d: f"Given his pace and the gaps, the model expected {D[d]['exp']:.0f} overtakes since 2021. He made {D[d]['made']}."
     add("made", ratio, lambda d, v, i: ("Beats the model", line(d)), need=lambda x, v: v > 1.15)
     add("short", ratio, lambda d, v, i: ("Model expected more", line(d)), low=True, need=lambda x, v: v < 0.85)
-    add("lap1", {d: x["lap1"] for d, x in D.items()}, lambda d, v, i: ("Lap one hero", f"Has gained {v:.0f} places on opening laps since 2022, after subtracting the ones he lost.{best(i, 'most')}"), need=lambda x, v: v >= 25)
-    add("lap1bad", {d: x["lap1"] for d, x in D.items()}, lambda d, v, i: ("Lap one tax", f"Has lost {-v:.0f} more places than he gained on opening laps since 2022. Starting near the front leaves more to lose."), low=True, need=lambda x, v: v <= -20)
+    add("lap1", {d: x["lap1"] for d, x in D.items()}, lambda d, v, i: ("Lap one hero", f"Has gained {v:.0f} places on opening laps since 2021, after subtracting the ones he lost.{best(i, 'most')}"), need=lambda x, v: v >= 25)
+    add("lap1bad", {d: x["lap1"] for d, x in D.items()}, lambda d, v, i: ("Lap one tax", f"Has lost {-v:.0f} more places than he gained on opening laps since 2021. Starting near the front leaves more to lose."), low=True, need=lambda x, v: v <= -20)
     add("led", {d: x["leadlost"] for d, x in D.items()}, lambda d, v, i: ("Led, didn't win", f"Has led {v} laps in races he did not win.{best(i, 'most')}"), need=lambda x, v: v >= 10)
-    add("pit", {d: x["pit"] / 60 for d, x in D.items()}, lambda d, v, i: ("Time in the pits", f"His {D[d]['stops']} pit stops since 2022 have cost him about {v:.0f} minutes in total."), need=lambda x, v: x["stops"] > 100)
+    add("pit", {d: x["pit"] / 60 for d, x in D.items()}, lambda d, v, i: ("Time in the pits", f"His {D[d]['stops']} pit stops since 2021 have cost him about {v:.0f} minutes in total."), need=lambda x, v: x["stops"] > 100)
     add("home", {d: x["pos"].max() / x["pos"].sum() for d, x in D.items()}, lambda d, v, i: ("Home position", f"Has spent {100 * v:.0f}% of all his racing laps in P{D[d]['pos'].argmax()}, more than in any other place."))
 
     used, out = {}, {}

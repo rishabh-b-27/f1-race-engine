@@ -70,6 +70,8 @@ def pass_delta(location):
 
 # One-off sporting rules that change what a legal strategy is.
 SPECIAL_RULES = {
-    (2025, "monaco"): {"minStops": 2},    # two mandatory stops
-    (2025, "lusail"): {"maxStint": 25},   # 25-lap limit on every tyre set
+    (2023, "lusail"): {"maxStint": 18},   # 18-lap limit on every tyre set
+    (2025, "monaco"): {"minStops": 2},    # two mandatory stops, dropped again for 2026
+    (2025, "lusail"): {"maxStint": 25},   # 25-lap limit
+    (2026, "lusail"): {"maxStint": 27},   # 27-lap limit
 }
